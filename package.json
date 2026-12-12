@@ -1,0 +1,13 @@
+{
+  "name": "sample-drone-app",
+  "version": "1.0.0",
+  "description": "Sample application for Drone CI demonstration",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "node test.js",
+    "build": "echo 'Building application...' && mkdir -p dist && cp app.js dist/"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
