@@ -1,0 +1,601 @@
+Lab 4: Running Tests with Drone CI
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Configure Drone CI to automatically run tests in CI/CD pipelines
+Create and modify .drone.yml configuration files with multi-stage, parallel, and conditional testing
+Set up service containers (Redis, PostgreSQL) for integration testing
+Trigger, monitor, and debug test pipeline execution
+Troubleshoot and optimize common CI/CD testing workflow issues
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Git version control system
+Familiarity with Docker containers and basic Docker commands
+Knowledge of YAML file structure and syntax
+Understanding of software testing concepts (unit vs. integration tests)
+Experience with command-line interface operations
+Basic knowledge of continuous integration concepts
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required tools during the lab exercises.
+
+Task 1: Environment Setup and Drone CI Installation
+Subtask 1.1: Install Required Tools
+Update the system and install necessary packages:
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y curl wget git vim nano docker.io docker-compose
+Start and enable Docker service:
+
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+newgrp docker
+Verify Docker is working:
+
+docker --version
+docker-compose --version
+docker run hello-world
+Deliverable: The hello-world container prints Hello from Docker!, confirming Docker is functional.
+
+Subtask 1.2: Deploy Drone CI Server, Runner, and Gitea
+Create a working directory:
+
+mkdir -p ~/drone-lab
+cd ~/drone-lab
+Create the Docker Compose file:
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - drone-data:/data
+    environment:
+      - DRONE_GITEA_SERVER=http://gitea:3000
+      - DRONE_GITEA_CLIENT_ID=drone
+      - DRONE_GITEA_CLIENT_SECRET=drone_secret
+      - DRONE_RPC_SECRET=super-secret-key
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+    depends_on:
+      - gitea
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-secret-key
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    depends_on:
+      - drone-server
+
+  gitea:
+    image: gitea/gitea:1.20
+    container_name: gitea
+    ports:
+      - "3001:3000"
+    volumes:
+      - gitea-data:/data
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__database__DB_TYPE=sqlite3
+      - GITEA__security__INSTALL_LOCK=true
+      - GITEA__service__DISABLE_REGISTRATION=false
+
+volumes:
+  drone-data:
+  gitea-data:
+EOF
+Start the services and wait for them to initialize:
+
+docker-compose up -d
+sleep 180
+docker-compose ps
+Deliverable: docker-compose ps shows drone-server, drone-runner, and gitea containers with Up status.
+
+Subtask 1.3: Configure Gitea and Connect Drone
+Open a browser to http://localhost:3001 and complete the Gitea setup wizard, creating an admin user with username admin and password admin123. Then create a new repository named test-project.
+
+Register a Drone OAuth application inside Gitea:
+
+docker exec -it gitea gitea admin auth add-oauth \
+  --name drone \
+  --provider custom \
+  --key drone \
+  --secret drone_secret \
+  --auto-discover-url http://localhost:8080/.well-known/openid_configuration \
+  --redirect-uri http://localhost:8080/login
+Open http://localhost:8080, log in with the Gitea admin credentials, and confirm you land on the Drone dashboard listing your Gitea repositories.
+
+Deliverable: The Drone web UI at http://localhost:8080 shows the admin/test-project repository in the repository list (not yet activated).
+
+Task 2: Build a Tested Application and a Multi-Stage Pipeline
+Subtask 2.1: Create the Sample Node.js Application with Tests
+Initialize the project:
+
+mkdir -p ~/test-project
+cd ~/test-project
+git init
+Create package.json:
+
+cat > package.json << 'EOF'
+{
+  "name": "test-project",
+  "version": "1.0.0",
+  "description": "Sample application for Drone CI testing",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "jest": "^29.5.0",
+    "eslint": "^8.42.0",
+    "supertest": "^6.3.3"
+  }
+}
+EOF
+Create the application (app.js):
+
+cat > app.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.use(express.json());
+
+const calculator = {
+  add: (a, b) => a + b,
+  subtract: (a, b) => a - b,
+  multiply: (a, b) => a * b,
+  divide: (a, b) => {
+    if (b === 0) throw new Error('Division by zero');
+    return a / b;
+  }
+};
+
+app.get('/', (req, res) => {
+  res.json({ message: 'Calculator API is running' });
+});
+
+app.post('/add', (req, res) => {
+  const { a, b } = req.body;
+  res.json({ result: calculator.add(a, b) });
+});
+
+app.post('/subtract', (req, res) => {
+  const { a, b } = req.body;
+  res.json({ result: calculator.subtract(a, b) });
+});
+
+app.post('/multiply', (req, res) => {
+  const { a, b } = req.body;
+  res.json({ result: calculator.multiply(a, b) });
+});
+
+app.post('/divide', (req, res) => {
+  try {
+    const { a, b } = req.body;
+    res.json({ result: calculator.divide(a, b) });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(port, () => {
+    console.log(`Calculator API listening on port ${port}`);
+  });
+}
+
+module.exports = { app, calculator };
+EOF
+Create the unit tests:
+
+mkdir -p tests
+cat > tests/calculator.test.js << 'EOF'
+const { calculator } = require('../app');
+
+describe('Calculator Functions', () => {
+  describe('Addition', () => {
+    test('should add two positive numbers', () => {
+      expect(calculator.add(2, 3)).toBe(5);
+    });
+    test('should add negative numbers', () => {
+      expect(calculator.add(-2, -3)).toBe(-5);
+    });
+  });
+
+  describe('Subtraction', () => {
+    test('should subtract two numbers', () => {
+      expect(calculator.subtract(5, 3)).toBe(2);
+    });
+  });
+
+  describe('Multiplication', () => {
+    test('should multiply two numbers', () => {
+      expect(calculator.multiply(4, 5)).toBe(20);
+    });
+  });
+
+  describe('Division', () => {
+    test('should divide two numbers', () => {
+      expect(calculator.divide(10, 2)).toBe(5);
+    });
+    test('should throw error for division by zero', () => {
+      expect(() => calculator.divide(10, 0)).toThrow('Division by zero');
+    });
+  });
+});
+EOF
+Create the integration tests:
+
+cat > tests/api.test.js << 'EOF'
+const request = require('supertest');
+const { app } = require('../app');
+
+describe('API Endpoints', () => {
+  test('GET / should return welcome message', async () => {
+    const response = await request(app).get('/').expect(200);
+    expect(response.body.message).toBe('Calculator API is running');
+  });
+
+  test('POST /add should add two numbers', async () => {
+    const response = await request(app).post('/add').send({ a: 5, b: 3 }).expect(200);
+    expect(response.body.result).toBe(8);
+  });
+
+  test('POST /divide should return error for division by zero', async () => {
+    const response = await request(app).post('/divide').send({ a: 10, b: 0 }).expect(400);
+    expect(response.body.error).toBe('Division by zero');
+  });
+});
+EOF
+Add Jest and ESLint configuration:
+
+cat > jest.config.js << 'EOF'
+module.exports = {
+  testEnvironment: 'node',
+  collectCoverageFrom: ['**/*.js', '!**/node_modules/**', '!**/coverage/**', '!jest.config.js'],
+  coverageThreshold: {
+    global: { branches: 70, functions: 70, lines: 70, statements: 70 }
+  }
+};
+EOF
+
+cat > .eslintrc.js << 'EOF'
+module.exports = {
+  env: { node: true, es2021: true, jest: true },
+  extends: 'eslint:recommended',
+  parserOptions: { ecmaVersion: 12, sourceType: 'module' },
+  rules: {
+    'no-unused-vars': 'error',
+    'no-console': 'warn',
+    'indent': ['error', 2],
+    'quotes': ['error', 'single'],
+    'semi': ['error', 'always']
+  }
+};
+EOF
+Install dependencies locally and confirm tests pass before pushing to CI:
+
+npm install
+npm test
+Deliverable: npm test output shows all test suites passing (for example Tests: 8 passed, 8 total).
+
+Subtask 2.2: Create a Multi-Stage .drone.yml with Service Containers
+Create the pipeline configuration with dependency install, lint, unit tests, integration tests (backed by Redis and PostgreSQL service containers), and coverage reporting:
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: comprehensive-testing
+
+services:
+  - name: redis
+    image: redis:7-alpine
+    ports:
+      - 6379
+
+  - name: postgres
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: testuser
+      POSTGRES_PASSWORD: testpass
+      POSTGRES_DB: testdb
+    ports:
+      - 5432
+
+steps:
+  - name: wait-for-services
+    image: alpine:latest
+    commands:
+      - apk add --no-cache postgresql-client redis
+      - sleep 10
+      - until pg_isready -h postgres -p 5432 -U testuser; do sleep 1; done
+      - until redis-cli -h redis ping; do sleep 1; done
+      - echo "All services are ready"
+
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - npm ci
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+
+  - name: lint-code
+    image: node:18-alpine
+    commands:
+      - npm run lint
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+
+  - name: unit-tests
+    image: node:18-alpine
+    environment:
+      NODE_ENV: test
+    commands:
+      - npm test -- --testPathPattern=tests/calculator.test.js --verbose
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - lint-code
+
+  - name: integration-tests
+    image: node:18-alpine
+    environment:
+      NODE_ENV: test
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://testuser:testpass@postgres:5432/testdb
+    commands:
+      - npm test -- --testPathPattern=tests/api.test.js --verbose
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - unit-tests
+      - wait-for-services
+
+  - name: coverage-report
+    image: node:18-alpine
+    commands:
+      - npm run test:coverage
+      - echo "Coverage report generated"
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - integration-tests
+
+  - name: security-audit
+    image: node:18-alpine
+    commands:
+      - npm audit --audit-level=high
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+    failure: ignore
+
+volumes:
+  - name: node-modules
+    temp: {}
+
+trigger:
+  branch:
+    - main
+    - develop
+  event:
+    - push
+    - pull_request
+EOF
+Commit the project and connect it to Gitea:
+
+git add .
+git config user.name "Test User"
+git config user.email "test@example.com"
+git commit -m "Initial commit with Drone CI configuration"
+git remote add origin http://localhost:3001/admin/test-project.git
+git push -u origin main
+Activate the repository in Drone (http://localhost:8080, log in with the Gitea admin credentials, click Activate Repository for test-project).
+
+Deliverable: Pushing to main triggers a build visible at http://localhost:8080/admin/test-project, with all steps (wait-for-services, install-dependencies, lint-code, unit-tests, integration-tests, coverage-report) showing a green checkmark.
+
+Task 3: Parallel, Conditional Pipelines and Troubleshooting
+Subtask 3.1: Add Parallel and Conditional Testing Stages
+Replace .drone.yml with a version that runs lint, unit tests, and integration tests in parallel (all depending only on install-dependencies), and gates full coverage reporting to the main branch only:
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: parallel-conditional-testing
+
+steps:
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - npm ci
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+
+  - name: lint-parallel
+    image: node:18-alpine
+    commands:
+      - npm run lint
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+
+  - name: unit-tests-parallel
+    image: node:18-alpine
+    commands:
+      - npm test -- --testPathPattern=tests/calculator.test.js --maxWorkers=2
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+
+  - name: integration-tests-parallel
+    image: node:18-alpine
+    commands:
+      - npm test -- --testPathPattern=tests/api.test.js --maxWorkers=2
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+
+  - name: full-coverage-main-only
+    image: node:18-alpine
+    commands:
+      - npm run test:coverage
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - lint-parallel
+      - unit-tests-parallel
+      - integration-tests-parallel
+    when:
+      branch:
+        - main
+
+  - name: feature-branch-summary
+    image: node:18-alpine
+    commands:
+      - echo "Feature branch checks completed without full coverage gate"
+    depends_on:
+      - lint-parallel
+      - unit-tests-parallel
+      - integration-tests-parallel
+    when:
+      branch:
+        exclude:
+          - main
+
+volumes:
+  - name: node-modules
+    temp: {}
+
+trigger:
+  event:
+    - push
+    - pull_request
+EOF
+Commit and push, then create and push a develop branch to observe conditional behavior:
+
+git add .drone.yml
+git commit -m "Add parallel and conditional testing stages"
+git push origin main
+
+git checkout -b develop
+git push -u origin develop
+Deliverable: The main branch build shows full-coverage-main-only executed; the develop branch build shows feature-branch-summary executed instead, and lint-parallel, unit-tests-parallel, and integration-tests-parallel run concurrently (visible as overlapping start times in the Drone UI step timeline).
+
+Subtask 3.2: Debug, Monitor, and Resolve Pipeline Issues
+Create a debugging script that collects diagnostic information in one place:
+
+cat > debug-pipeline.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Drone CI Debug Information ==="
+echo "Timestamp: $(date)"
+
+echo
+echo "1. Docker containers status:"
+docker ps -a
+
+echo
+echo "2. Docker compose services:"
+cd ~/drone-lab && docker-compose ps
+
+echo
+echo "3. Drone server logs (last 50 lines):"
+docker logs drone-server --tail 50
+
+echo
+echo "4. Drone runner logs (last 50 lines):"
+docker logs drone-runner --tail 50
+
+echo
+echo "5. System resources:"
+df -h
+free -h
+
+echo
+echo "6. Network connectivity:"
+curl -s http://localhost:8080/healthz || echo "Drone server not responding"
+curl -s http://localhost:3001 | grep -q "Gitea" && echo "Gitea is accessible" || echo "Gitea not accessible"
+
+echo
+echo "Debug information collection completed."
+EOF
+
+chmod +x debug-pipeline.sh
+./debug-pipeline.sh
+Deliberately break the pipeline to practice troubleshooting: introduce a lint failure by adding an unused variable to app.js, commit, and push:
+
+cd ~/test-project
+sed -i '1a const unusedVariable = 42;' app.js
+git add app.js
+git commit -m "Introduce intentional lint error for troubleshooting"
+git push origin main
+Check the failing build in the Drone UI, identify the failing step (lint-parallel), fix it, and push the fix:
+
+sed -i '/const unusedVariable = 42;/d' app.js
+git add app.js
+git commit -m "Fix lint error"
+git push origin main
+Common Issues and Solutions:
+
+Container fails to start: Check disk space with docker system prune and re-run docker-compose up -d.
+Tests hang or time out: Check service health with docker logs <service> (for example docker logs postgres or docker logs redis) to confirm the service accepted connections before tests ran.
+Pipeline not triggering on push: Verify the webhook was created in the Gitea repository's Settings > Webhooks panel, and confirm the OAuth application (client ID/secret) configured in Subtask 1.3 matches the values in docker-compose.yml.
+Lint or test step fails unexpectedly: Re-run debug-pipeline.sh and inspect docker logs drone-runner --tail 50 for the specific step's command output; the step name in the log corresponds to the step name in .drone.yml.
+node-modules volume appears empty between steps: Confirm every step that needs installed packages mounts the same name: node-modules volume defined in the volumes section.
+Deliverable: A screenshot-equivalent verification: the first push shows a failed build with lint-parallel marked red in the Drone UI; after the fix is pushed, the subsequent build shows all steps green.
+
+Expected Outcomes
+A running Drone CI + Gitea stack where pushes to the test-project repository automatically trigger pipelines
+A .drone.yml capable of parallel test execution, branch-conditional stages, and service-container-backed integration tests
+Hands-on experience diagnosing and fixing a real pipeline failure using Drone logs and the debug script
+Conclusion
+In this lab, students built a complete, self-hosted CI/CD environment using Drone CI, Gitea, and Docker, then used it to automate testing for a Node.js calculator application. Specifically, students:
+
+Deployed and connected Drone CI server, a Docker runner, and Gitea using Docker Compose
+Built a sample Node.js application with unit tests, integration tests, linting, and coverage thresholds
+Configured .drone.yml files with multi-stage testing, service containers (Redis and PostgreSQL), and conditional execution based on branch
+Ran parallel test stages and verified concurrent execution in the Drone web UI
+Monitored and debugged pipeline execution, including deliberately introducing and resolving a lint failure
+Applied a documented troubleshooting workflow for common CI/CD issues such as stalled services, misconfigured webhooks, and volume mounting mistakes
+Students should now understand how to set up Drone CI, write .drone.yml configurations, run parallel and conditional tests, monitor pipelines, and troubleshoot CI/CD issues. Review the web UI at http://localhost:8080 to verify all pipeline stages executed successfully across both the main and develop branches before concluding the lab.
