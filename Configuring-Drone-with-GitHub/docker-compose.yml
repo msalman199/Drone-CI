@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ./drone-data:/data
+    environment:
+      - DRONE_GITHUB_CLIENT_ID=Ov23liwuUirrESAYQGEi
+      - DRONE_GITHUB_CLIENT_SECRET=232ee0e173df61443674aa5681411fdbd6756a37
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:msalman199,admin:true
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    depends_on:
+      - drone-server
+    restart: unless-stopped
+
