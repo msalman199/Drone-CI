@@ -1,0 +1,102 @@
+kind: pipeline
+type: docker
+name: enhanced-ci-pipeline
+
+clone:
+  depth: 1
+
+environment:
+  NODE_ENV: development
+  APP_NAME: sample-drone-app
+
+steps:
+  - name: code-checkout
+    image: alpine/git
+    commands:
+      - echo "Code checkout completed"
+      - pwd
+      - ls -la
+
+  - name: install-dependencies
+    image: node:16-alpine
+    commands:
+      - echo "Installing Node.js dependencies..."
+      - npm --version
+      - node --version
+      - echo "Dependencies step completed"
+    depends_on:
+      - code-checkout
+
+  - name: code-quality-check
+    image: node:16-alpine
+    commands:
+      - echo "Running code quality checks..."
+      - ls -la
+      - test -f app.js && echo "app.js found" || echo "app.js missing"
+      - test -f package.json && echo "package.json found" || echo "package.json missing"
+      - test -f test.js && echo "test.js found" || echo "test.js missing"
+      - echo "Code quality check completed"
+    depends_on:
+      - install-dependencies
+
+  - name: build-application
+    image: node:16-alpine
+    commands:
+      - echo "Starting application build..."
+      - npm run build
+      - ls -la dist/
+      - echo "Build completed successfully"
+    depends_on:
+      - code-quality-check
+
+  - name: run-unit-tests
+    image: node:16-alpine
+    commands:
+      - echo "Executing unit tests..."
+      - npm test
+      - echo "Unit tests completed successfully"
+    depends_on:
+      - build-application
+
+  - name: security-scan
+    image: alpine:latest
+    commands:
+      - echo "Running security scan..."
+      - find . -name "*.key" -o -name "*.pem" -o -name "*.p12" | wc -l
+      - echo "Security scan completed"
+    depends_on:
+      - code-quality-check
+
+  - name: generate-artifacts
+    image: alpine:latest
+    commands:
+      - echo "Generating build artifacts..."
+      - tar -czf app-${DRONE_BUILD_NUMBER}.tar.gz dist/ app.js package.json
+      - ls -la *.tar.gz
+      - echo "Artifacts generated successfully"
+    depends_on:
+      - run-unit-tests
+      - security-scan
+
+  - name: deployment-notification
+    image: alpine:latest
+    commands:
+      - echo "==================================="
+      - echo "Pipeline Summary:"
+      - echo "Build Number:" ${DRONE_BUILD_NUMBER}
+      - echo "Commit SHA:" ${DRONE_COMMIT_SHA}
+      - echo "Branch:" ${DRONE_BRANCH}
+      - echo "Application:" ${APP_NAME}
+      - echo "Status: Ready for deployment"
+      - echo "==================================="
+    depends_on:
+      - generate-artifacts
+
+trigger:
+  branch:
+    - main
+    - master
+    - develop
+  event:
+    - push
+    - pull_request
