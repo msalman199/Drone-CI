@@ -1,0 +1,458 @@
+Lab 1: Installing Drone CI
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Drone CI server on a Linux machine
+Set up Drone agents to execute CI/CD pipelines
+Configure Drone with a Git repository provider
+Create and run a basic pipeline to verify the installation
+Understand the architecture and components of Drone CI
+Prerequisites
+Before starting this lab, you should have:
+
+Basic knowledge of Linux command line operations
+Understanding of Git version control concepts
+Familiarity with YAML file format
+Basic understanding of CI/CD concepts
+A GitHub account (we'll create a test repository)
+Lab Environment
+Al Nafi provides you with a ready-to-use Linux-based cloud machine. Simply click Start Lab to access your environment. The provided Linux machine is bare metal with no pre-installed tools, so you will install all required components during this lab.
+
+Task 1: Prepare the Environment and Install Dependencies
+Subtask 1.1: Update the System and Install Required Packages
+First, let's update the system and install the necessary dependencies.
+
+# Update package lists
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y curl wget git docker.io docker-compose openssl
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+
+# Verify Docker installation
+docker --version
+docker-compose --version
+Subtask 1.2: Create Working Directory Structure
+Create a dedicated directory structure for our Drone CI installation.
+
+# Create main directory for Drone
+mkdir -p ~/drone-ci
+cd ~/drone-ci
+
+# Create subdirectories for configuration and data
+mkdir -p config data logs
+Task 2: Install and Configure Drone Server
+Subtask 2.1: Generate Required Secrets
+Drone requires several secrets for secure operation. Let's generate them.
+
+# Generate RPC secret (shared between server and agents)
+export DRONE_RPC_SECRET=$(openssl rand -hex 16)
+echo "DRONE_RPC_SECRET: $DRONE_RPC_SECRET"
+
+# Save the secret to a file for later use
+echo "DRONE_RPC_SECRET=$DRONE_RPC_SECRET" > ~/drone-ci/config/secrets.env
+
+# Generate user filter secret (optional but recommended)
+export DRONE_USER_FILTER=$(openssl rand -hex 8)
+echo "DRONE_USER_FILTER=$DRONE_USER_FILTER" >> ~/drone-ci/config/secrets.env
+
+echo "Secrets generated and saved to ~/drone-ci/config/secrets.env"
+Subtask 2.2: Create GitHub OAuth Application
+For this lab, we'll use GitHub as our Git provider. You need to create a GitHub OAuth application:
+
+Go to GitHub.com and log into your account
+Navigate to Settings > Developer settings > OAuth Apps
+Click "New OAuth App"
+Fill in the details:
+Application name: Drone CI Lab
+Homepage URL: http://localhost:8080
+Authorization callback URL: http://localhost:8080/login
+Click "Register application"
+Note down the Client ID and Client Secret
+Subtask 2.3: Create Drone Server Configuration
+Create a Docker Compose file for the Drone server.
+
+# Create docker-compose.yml for Drone server
+cat > ~/drone-ci/docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data:/data
+      - ./logs:/var/log/drone
+    environment:
+      # Server settings
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      
+      # Database settings (SQLite for simplicity)
+      - DRONE_DATABASE_DRIVER=sqlite3
+      - DRONE_DATABASE_DATASOURCE=/data/database.sqlite
+      
+      # GitHub OAuth settings (replace with your values)
+      - DRONE_GITHUB_CLIENT_ID=your_github_client_id
+      - DRONE_GITHUB_CLIENT_SECRET=your_github_client_secret
+      
+      # RPC settings
+      - DRONE_RPC_SECRET=${DRONE_RPC_SECRET}
+      
+      # User settings
+      - DRONE_USER_CREATE=username:your_github_username,admin:true
+      
+      # Logging
+      - DRONE_LOGS_DEBUG=true
+      - DRONE_LOGS_TEXT=true
+      
+    restart: unless-stopped
+    networks:
+      - drone-network
+
+networks:
+  drone-network:
+    driver: bridge
+EOF
+Subtask 2.4: Configure Environment Variables
+Now let's set up the environment variables properly.
+
+# Load the secrets
+source ~/drone-ci/config/secrets.env
+
+# Create a complete environment file
+cat > ~/drone-ci/.env << EOF
+# RPC Secret
+DRONE_RPC_SECRET=$DRONE_RPC_SECRET
+
+# Replace these with your actual GitHub OAuth credentials
+DRONE_GITHUB_CLIENT_ID=your_actual_client_id
+DRONE_GITHUB_CLIENT_SECRET=your_actual_client_secret
+
+# Replace with your GitHub username
+DRONE_USER_CREATE=username:your_github_username,admin:true
+EOF
+
+echo "Please edit ~/drone-ci/.env file and replace the placeholder values with your actual GitHub OAuth credentials and username"
+Subtask 2.5: Start Drone Server
+# Navigate to drone directory
+cd ~/drone-ci
+
+# Start Drone server
+docker-compose up -d drone-server
+
+# Check if the container is running
+docker ps
+
+# Check logs to ensure everything is working
+docker logs drone-server
+
+# Wait for the server to start (usually takes 30-60 seconds)
+sleep 30
+
+# Test if Drone server is accessible
+curl -I http://localhost:8080
+Task 3: Install and Configure Drone Agent
+Subtask 3.1: Create Drone Agent Configuration
+Create a separate Docker Compose file for the Drone agent.
+
+# Create docker-compose-agent.yml
+cat > ~/drone-ci/docker-compose-agent.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-agent:
+    image: drone/drone-runner-docker:1
+    container_name: drone-agent
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # Agent settings
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server:80
+      - DRONE_RPC_SECRET=${DRONE_RPC_SECRET}
+      
+      # Runner settings
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner-1
+      
+      # Logging
+      - DRONE_DEBUG=true
+      - DRONE_TRACE=true
+      
+    restart: unless-stopped
+    depends_on:
+      - drone-server
+    networks:
+      - drone-network
+
+networks:
+  drone-network:
+    external: true
+    name: drone-ci_drone-network
+EOF
+Subtask 3.2: Start Drone Agent
+# Start the Drone agent
+docker-compose -f docker-compose-agent.yml up -d
+
+# Verify both containers are running
+docker ps
+
+# Check agent logs
+docker logs drone-agent
+
+# Verify network connectivity between server and agent
+docker network ls
+docker network inspect drone-ci_drone-network
+Task 4: Verify Installation and Create Test Pipeline
+Subtask 4.1: Access Drone Web Interface
+# Check if Drone server is responding
+curl -s http://localhost:8080/healthz
+
+# Get the server status
+curl -s http://localhost:8080/api/system/stats
+Open your web browser and navigate to http://localhost:8080. You should see the Drone CI login page.
+
+Click "Continue" to authenticate with GitHub
+Authorize the Drone application
+You should be redirected to the Drone dashboard
+Subtask 4.2: Create a Test Repository
+Create a simple test repository to verify the pipeline functionality.
+
+# Create a test directory
+mkdir -p ~/test-drone-repo
+cd ~/test-drone-repo
+
+# Initialize git repository
+git init
+
+# Create a simple application file
+cat > hello.py << 'EOF'
+#!/usr/bin/env python3
+print("Hello from Drone CI!")
+print("Pipeline is working correctly!")
+EOF
+
+# Create a Drone pipeline configuration
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: test-pipeline
+
+steps:
+- name: hello-world
+  image: python:3.9-alpine
+  commands:
+  - echo "Starting Drone CI test pipeline"
+  - python hello.py
+  - echo "Pipeline completed successfully!"
+
+- name: system-info
+  image: alpine:latest
+  commands:
+  - echo "System Information:"
+  - uname -a
+  - date
+  - echo "Drone CI is working!"
+
+trigger:
+  branch:
+  - main
+  - master
+EOF
+
+# Create README file
+cat > README.md << 'EOF'
+# Drone CI Test Repository
+
+This is a test repository for verifying Drone CI installation.
+
+## Pipeline Status
+
+The pipeline will:
+1. Run a simple Python script
+2. Display system information
+3. Confirm Drone CI is working correctly
+EOF
+
+# Add files to git
+git add .
+git commit -m "Initial commit with Drone CI pipeline"
+Subtask 4.3: Push Repository to GitHub
+# Create repository on GitHub (you'll need to do this manually)
+echo "Please create a new repository on GitHub named 'drone-ci-test'"
+echo "Then run the following commands with your actual repository URL:"
+
+echo "git remote add origin https://github.com/YOUR_USERNAME/drone-ci-test.git"
+echo "git branch -M main"
+echo "git push -u origin main"
+After creating the repository on GitHub and pushing the code:
+
+Go back to your Drone web interface at http://localhost:8080
+Click "Sync" to refresh your repositories
+Find your test repository and click "Activate"
+The pipeline should automatically trigger
+Subtask 4.4: Monitor Pipeline Execution
+# Monitor Drone server logs
+docker logs -f drone-server &
+
+# Monitor agent logs in another terminal
+docker logs -f drone-agent &
+
+# Check running containers during pipeline execution
+watch -n 2 'docker ps'
+In the Drone web interface, you should see:
+
+The repository listed in your dashboard
+Pipeline execution status
+Build logs showing the steps being executed
+Success or failure status
+Subtask 4.5: Verify Pipeline Results
+# Check if pipeline containers were created and cleaned up
+docker ps -a | grep drone
+
+# View detailed logs from Drone server
+docker logs drone-server | tail -50
+
+# Check agent connectivity
+docker exec drone-agent ps aux
+Task 5: Configuration Verification and Testing
+Subtask 5.1: Test Manual Pipeline Trigger
+# Create a simple script to trigger builds via API
+cat > ~/drone-ci/trigger-build.sh << 'EOF'
+#!/bin/bash
+
+# Configuration
+DRONE_SERVER="http://localhost:8080"
+REPO_OWNER="your_github_username"
+REPO_NAME="drone-ci-test"
+
+echo "Triggering manual build for $REPO_OWNER/$REPO_NAME"
+
+# Note: You'll need to get your API token from Drone web interface
+# Go to User Settings > Tokens to generate one
+echo "Please generate an API token from Drone web interface and update this script"
+EOF
+
+chmod +x ~/drone-ci/trigger-build.sh
+Subtask 5.2: Verify System Health
+# Create a health check script
+cat > ~/drone-ci/health-check.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Drone CI Health Check ==="
+echo
+
+echo "1. Checking Docker containers:"
+docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+echo
+
+echo "2. Checking Drone server health:"
+curl -s http://localhost:8080/healthz || echo "Server health check failed"
+echo
+
+echo "3. Checking server logs (last 10 lines):"
+docker logs drone-server --tail 10
+echo
+
+echo "4. Checking agent logs (last 10 lines):"
+docker logs drone-agent --tail 10
+echo
+
+echo "5. Checking disk usage:"
+df -h ~/drone-ci/
+echo
+
+echo "6. Checking network connectivity:"
+docker network inspect drone-ci_drone-network --format '{{.Name}}: {{len .Containers}} containers'
+echo
+
+echo "=== Health Check Complete ==="
+EOF
+
+chmod +x ~/drone-ci/health-check.sh
+
+# Run the health check
+./health-check.sh
+Troubleshooting Common Issues
+Issue 1: Containers Not Starting
+# Check Docker service status
+sudo systemctl status docker
+
+# Check available disk space
+df -h
+
+# Check container logs for errors
+docker logs drone-server
+docker logs drone-agent
+Issue 2: Agent Cannot Connect to Server
+# Verify network connectivity
+docker network ls
+docker exec drone-agent ping drone-server
+
+# Check RPC secret consistency
+grep DRONE_RPC_SECRET ~/drone-ci/.env
+docker exec drone-server env | grep DRONE_RPC_SECRET
+docker exec drone-agent env | grep DRONE_RPC_SECRET
+Issue 3: GitHub Authentication Issues
+# Verify GitHub OAuth settings
+docker exec drone-server env | grep DRONE_GITHUB
+
+# Check server logs for authentication errors
+docker logs drone-server | grep -i github
+Issue 4: Pipeline Not Triggering
+# Check webhook delivery in GitHub repository settings
+echo "Go to GitHub repo > Settings > Webhooks to check delivery status"
+
+# Verify repository is activated in Drone
+curl -H "Authorization: Bearer YOUR_TOKEN" http://localhost:8080/api/user/repos
+Lab Cleanup (Optional)
+If you want to clean up the installation:
+
+# Stop and remove containers
+cd ~/drone-ci
+docker-compose down
+docker-compose -f docker-compose-agent.yml down
+
+# Remove Docker images (optional)
+docker rmi drone/drone:2 drone/drone-runner-docker:1
+
+# Remove data (optional - this will delete all build history)
+# rm -rf ~/drone-ci/data
+
+# Remove network
+docker network rm drone-ci_drone-network
+Conclusion
+Congratulations! You have successfully completed Lab 1: Installing Drone CI. In this lab, you have accomplished the following:
+
+Key Achievements:
+
+Installed Drone CI server using Docker containers on a single Linux machine
+Configured Drone agents to execute CI/CD pipelines with proper networking
+Integrated with GitHub using OAuth authentication for repository access
+Created and executed a test pipeline to verify the complete installation
+Learned troubleshooting techniques for common Drone CI issues
+Why This Matters: Drone CI is a powerful, lightweight continuous integration platform that enables teams to automate their software delivery pipelines. By mastering Drone CI installation and configuration, you've gained valuable skills in:
+
+DevOps automation - Understanding how CI/CD systems work at the infrastructure level
+Container orchestration - Working with Docker containers and networking
+Security configuration - Managing secrets and authentication in CI/CD systems
+Pipeline as code - Using YAML to define automated workflows
+Next Steps: With Drone CI now running on your system, you're ready to explore more advanced features such as:
+
+Creating complex multi-stage pipelines
+Implementing automated testing and deployment workflows
+Configuring different types of runners and executors
+Setting up notifications and integrations with other tools
+This foundation will serve you well as you continue to build and maintain modern software delivery pipelines in professional environments.
