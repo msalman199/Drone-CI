@@ -1,0 +1,39 @@
+kind: pipeline
+type: docker
+name: sequential-pipeline
+
+steps:
+- name: install-dependencies
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+
+- name: code-quality-check
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - flake8 app.py test_app.py --max-line-length=88
+
+- name: run-unit-tests
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+
+- name: build-docker-image
+  image: docker:24.0
+  volumes:
+  - name: dockersock
+    path: /var/run/docker.sock
+  commands:
+  - docker build -t sample-app:latest .
+
+volumes:
+- name: dockersock
+  host:
+    path: /var/run/docker.sock
+
+trigger:
+  branch:
+  - main
+  - master
