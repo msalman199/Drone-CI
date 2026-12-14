@@ -1,6 +1,6 @@
 kind: pipeline
 type: docker
-name: sequential-pipeline
+name: parallel-pipeline
 
 steps:
 - name: install-dependencies
@@ -13,12 +13,24 @@ steps:
   commands:
   - pip install -r requirements.txt
   - flake8 app.py test_app.py --max-line-length=88
+  depends_on:
+  - install-dependencies
 
 - name: run-unit-tests
   image: python:3.9
   commands:
   - pip install -r requirements.txt
   - python -m pytest test_app.py -v
+  depends_on:
+  - install-dependencies
+
+- name: security-scan
+  image: python:3.9
+  commands:
+  - pip install safety
+  - safety check -r requirements.txt --full-report || true
+  depends_on:
+  - install-dependencies
 
 - name: build-docker-image
   image: docker:24.0
@@ -27,6 +39,10 @@ steps:
     path: /var/run/docker.sock
   commands:
   - docker build -t sample-app:latest .
+  depends_on:
+  - code-quality-check
+  - run-unit-tests
+  - security-scan
 
 volumes:
 - name: dockersock
