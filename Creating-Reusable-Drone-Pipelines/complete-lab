@@ -1,0 +1,608 @@
+Lab 12: Creating Reusable Drone Pipelines
+Learning Objectives
+By the end of this lab, students will be able to:
+
+Understand the concept of reusable pipeline templates in Drone CI/CD
+Create modular pipeline structures that can be shared across multiple repositories
+Implement parameterization patterns for flexible pipeline configurations
+Apply reusable templates to real Node.js and Python project pipelines
+Validate pipeline YAML syntax and verify template consistency across projects
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of CI/CD concepts and workflows
+Familiarity with YAML syntax and structure
+Knowledge of Git version control system basics
+Understanding of Docker containers and containerization concepts
+Experience with Linux command line operations
+Required tools for this lab (installed in Task 1):
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git python3 python3-pip
+pip3 install pyyaml
+Docker is also required and is installed in Task 1 using the official convenience script.
+
+Lab Environment Setup
+This lab uses a Linux-based practice machine (a personal VM, cloud instance, or container is fine). All work is done locally against Git repositories and template files stored on disk â�� no external Drone server, GitHub account, or public network access is required to complete the tasks. This keeps the lab fully self-contained and safe to run in an isolated environment.
+
+Task 1: Setting Up the Lab Environment
+Subtask 1.1: Install Required Tools
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Git and Python tooling
+sudo apt install -y git python3 python3-pip
+pip3 install pyyaml
+
+# Install Docker (used later to validate Dockerfiles conceptually)
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify installations
+git --version
+python3 --version
+docker --version
+Deliverable: Output from all three --version commands showing installed versions, with no "command not found" errors.
+
+Subtask 1.2: Create the Lab Directory Structure
+# Create lab directory structure
+mkdir -p ~/drone-templates-lab
+cd ~/drone-templates-lab
+
+# Create directories for templates and simulated project repositories
+mkdir -p templates/base templates/nodejs templates/python
+mkdir -p repositories/project-web-app repositories/project-api-service
+mkdir -p examples
+
+# Initialize the templates repository
+cd ~/drone-templates-lab
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+ls -R
+Deliverable: A directory tree showing templates/, repositories/, and examples/ under ~/drone-templates-lab, and a successful git init with no errors.
+
+Task 2: Creating Reusable Pipeline Components
+Drone does not run a shared "template server" in this lab (no Drone server is installed, since that requires an external Git provider such as GitHub for OAuth). Instead, this task teaches the underlying skill that template systems automate: maintaining a single source-of-truth set of pipeline step definitions, and composing them consistently into valid .drone.yml files for each project. This is the same practice used with Drone's native kind: template feature, and the patterns transfer directly once a real Drone server and Git remote are available.
+
+Subtask 2.1: Create the Base Step Library
+cd ~/drone-templates-lab
+
+# Base setup steps common to every pipeline
+cat > templates/base/setup.yml << 'EOF'
+# Reusable step block: base setup and security scan
+# Copy these step definitions into any pipeline's "steps" list.
+steps:
+  - name: setup
+    image: alpine:3.19
+    commands:
+      - echo "Setting up environment for $${PROJECT_NAME}"
+      - echo "Branch: $${DRONE_BRANCH}"
+      - echo "Commit: $${DRONE_COMMIT_SHA}"
+
+  - name: security-scan
+    image: alpine:3.19
+    commands:
+      - echo "Running security scan for $${PROJECT_NAME}"
+      - echo "Scanning for common vulnerabilities..."
+      - echo "Security scan completed successfully"
+EOF
+
+cat > templates/base/deploy.yml << 'EOF'
+# Reusable step block: staging deployment with health checks
+steps:
+  - name: deploy-staging
+    image: alpine:3.19
+    commands:
+      - echo "Pre-deployment checks for $${PROJECT_NAME}"
+      - echo "Environment: staging"
+      - echo "Deploying $${PROJECT_NAME} to staging"
+      - echo "Deployment completed successfully"
+      - echo "Health check: OK"
+EOF
+
+cat > templates/nodejs/build.yml << 'EOF'
+# Reusable step block: Node.js install, lint, test, build
+steps:
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - echo "Installing Node.js dependencies for $${PROJECT_NAME}"
+      - npm ci
+
+  - name: lint
+    image: node:18-alpine
+    commands:
+      - echo "Running ESLint for $${PROJECT_NAME}"
+      - npm run lint
+
+  - name: test
+    image: node:18-alpine
+    commands:
+      - echo "Running tests for $${PROJECT_NAME}"
+      - npm test
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - echo "Building $${PROJECT_NAME}"
+      - npm run build
+EOF
+
+cat > templates/python/build.yml << 'EOF'
+# Reusable step block: Python install, lint, test
+steps:
+  - name: install-dependencies
+    image: python:3.9-slim
+    commands:
+      - echo "Installing Python dependencies for $${PROJECT_NAME}"
+      - pip install -r requirements.txt
+
+  - name: lint
+    image: python:3.9-slim
+    commands:
+      - echo "Running flake8 for $${PROJECT_NAME}"
+      - pip install flake8
+      - flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+
+  - name: test
+    image: python:3.9-slim
+    commands:
+      - echo "Running pytest for $${PROJECT_NAME}"
+      - pip install pytest
+      - pytest -v
+EOF
+
+ls templates/base templates/nodejs templates/python
+Deliverable: Four .yml files listed across templates/base, templates/nodejs, and templates/python, each containing a steps: key with named step blocks.
+
+Subtask 2.2: Create a Template Registry and Validation Script
+cd ~/drone-templates-lab
+
+cat > template-registry.yml << 'EOF'
+# Drone Template Registry
+# Documents available reusable step blocks and their required parameters
+templates:
+  base-setup:
+    path: templates/base/setup.yml
+    description: "Common setup and security scanning steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  base-deploy:
+    path: templates/base/deploy.yml
+    description: "Staging deployment steps with health checks"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  nodejs-build:
+    path: templates/nodejs/build.yml
+    description: "Node.js install, lint, test, build steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  python-build:
+    path: templates/python/build.yml
+    description: "Python install, lint, test steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+EOF
+
+cat > validate-templates.py << 'EOF'
+#!/usr/bin/env python3
+"""Validate that every template file under templates/ is syntactically valid
+YAML and contains a top-level 'steps' key."""
+
+import sys
+import glob
+import yaml
+
+def validate_file(path):
+    try:
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as exc:
+        print(f"FAIL {path}: YAML syntax error: {exc}")
+        return False
+
+    if not isinstance(data, dict) or "steps" not in data:
+        print(f"FAIL {path}: missing top-level 'steps' key")
+        return False
+
+    if not isinstance(data["steps"], list) or len(data["steps"]) == 0:
+        print(f"FAIL {path}: 'steps' must be a non-empty list")
+        return False
+
+    print(f"PASS {path}: valid YAML with {len(data['steps'])} step(s)")
+    return True
+
+def main():
+    files = sorted(glob.glob("templates/**/*.yml", recursive=True))
+    if not files:
+        print("No template files found under templates/")
+        sys.exit(1)
+
+    results = [validate_file(f) for f in files]
+
+    if all(results):
+        print(f"\nAll {len(files)} template files are valid.")
+        sys.exit(0)
+    else:
+        print(f"\n{results.count(False)} of {len(files)} template files failed validation.")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+EOF
+
+python3 validate-templates.py
+Deliverable: Running python3 validate-templates.py prints PASS for all four template files and ends with All 4 template files are valid., exiting with status code 0. Confirm with:
+
+echo "Exit code: $?"
+Subtask 2.3: Commit the Template Library
+cd ~/drone-templates-lab
+git add templates/ template-registry.yml validate-templates.py
+git commit -m "Add reusable Drone pipeline step templates and validator"
+git log --oneline
+Deliverable: git log --oneline shows one commit containing the template library.
+
+Task 3: Composing Templates into Project Pipelines
+Subtask 3.1: Build the Node.js Project Pipeline
+cd ~/drone-templates-lab/repositories/project-web-app
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+cat > package.json << 'EOF'
+{
+  "name": "project-web-app",
+  "version": "1.0.0",
+  "description": "Sample web application using reusable Drone pipeline steps",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "echo \"Running tests...\" && exit 0",
+    "lint": "echo \"Running ESLint...\" && exit 0",
+    "build": "echo \"Building application...\" && mkdir -p dist && echo built > dist/build.log"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
+EOF
+
+cat > index.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Project Web App!',
+    version: '1.0.0'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+
+module.exports = app;
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY . .
+EXPOSE 3000
+USER node
+CMD ["npm", "start"]
+EOF
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: web-app-pipeline
+
+steps:
+  - name: setup
+    image: alpine:3.19
+    commands:
+      - echo "Setting up environment for project-web-app"
+      - echo "Branch: ${DRONE_BRANCH}"
+      - echo "Commit: ${DRONE_COMMIT_SHA}"
+
+  - name: security-scan
+    image: alpine:3.19
+    commands:
+      - echo "Running security scan for project-web-app"
+      - echo "Scanning for common vulnerabilities..."
+      - echo "Security scan completed successfully"
+
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - echo "Installing Node.js dependencies for project-web-app"
+      - npm ci
+    depends_on:
+      - setup
+
+  - name: lint
+    image: node:18-alpine
+    commands:
+      - echo "Running ESLint for project-web-app"
+      - npm run lint
+    depends_on:
+      - install-dependencies
+
+  - name: test
+    image: node:18-alpine
+    commands:
+      - echo "Running tests for project-web-app"
+      - npm test
+    depends_on:
+      - install-dependencies
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - echo "Building project-web-app"
+      - npm run build
+    depends_on:
+      - lint
+      - test
+
+  - name: deploy-staging
+    image: alpine:3.19
+    commands:
+      - echo "Pre-deployment checks for project-web-app"
+      - echo "Environment: staging"
+      - echo "Deploying project-web-app to staging"
+      - echo "Deployment completed successfully"
+      - echo "Health check: OK"
+    depends_on:
+      - build
+    when:
+      branch:
+        - main
+      event:
+        - push
+
+trigger:
+  branch:
+    - main
+    - develop
+  event:
+    - push
+    - pull_request
+EOF
+
+git add .
+git commit -m "Initial commit: Node.js web app pipeline composed from reusable steps"
+Deliverable: A .drone.yml file in project-web-app containing the setup and security-scan steps from the base template followed by the four Node.js build steps and the deploy-staging step, with correct depends_on chaining. Verify it parses correctly:
+
+python3 -c "import yaml; yaml.safe_load(open('.drone.yml')); print('Valid YAML: OK')"
+Expected output: Valid YAML: OK
+
+Subtask 3.2: Build the Python Project Pipeline
+cd ~/drone-templates-lab/repositories/project-api-service
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+cat > requirements.txt << 'EOF'
+flask==2.3.3
+pytest==7.4.2
+flake8==6.0.0
+gunicorn==21.2.0
+EOF
+
+cat > app.py << 'EOF'
+from flask import Flask, jsonify
+import os
+
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return jsonify({
+        'service': 'Project API Service',
+        'version': '1.0.0'
+    })
+
+@app.route('/health')
+def health():
+    return jsonify({'status': 'healthy'})
+
+@app.route('/api/data')
+def get_data():
+    return jsonify({
+        'data': [
+            {'id': 1, 'name': 'Item 1'},
+            {'id': 2, 'name': 'Item 2'}
+        ],
+        'total': 2
+    })
+
+if __name__ == '__main__':
+    port = int(os.getenv('PORT', 5000))
+    app.run(host='0.0.0.0', port=port)
+EOF
+
+cat > test_app.py << 'EOF'
+import pytest
+from app import app
+
+@pytest.fixture
+def client():
+    app.config['TESTING'] = True
+    with app.test_client() as client:
+        yield client
+
+def test_home(client):
+    response = client.get('/')
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data['service'] == 'Project API Service'
+
+def test_health(client):
+    response = client.get('/health')
+    assert response.status_code == 200
+    assert response.get_json()['status'] == 'healthy'
+
+def test_api_data(client):
+    response = client.get('/api/data')
+    assert response.status_code == 200
+    assert response.get_json()['total'] == 2
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 5000
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "app:app"]
+EOF
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: api-service-pipeline
+
+steps:
+  - name: setup
+    image: alpine:3.19
+    commands:
+      - echo "Setting up environment for project-api-service"
+      - echo "Branch: ${DRONE_BRANCH}"
+      - echo "Commit: ${DRONE_COMMIT_SHA}"
+
+  - name: security-scan
+    image: alpine:3.19
+    commands:
+      - echo "Running security scan for project-api-service"
+      - echo "Scanning for common vulnerabilities..."
+      - echo "Security scan completed successfully"
+
+  - name: install-dependencies
+    image: python:3.9-slim
+    commands:
+      - echo "Installing Python dependencies for project-api-service"
+      - pip install -r requirements.txt
+    depends_on:
+      - setup
+
+  - name: lint
+    image: python:3.9-slim
+    commands:
+      - echo "Running flake8 for project-api-service"
+      - pip install flake8
+      - flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+    depends_on:
+      - install-dependencies
+
+  - name: test
+    image: python:3.9-slim
+    commands:
+      - echo "Running pytest for project-api-service"
+      - pip install pytest
+      - pytest -v
+    depends_on:
+      - install-dependencies
+
+  - name: deploy-staging
+    image: alpine:3.19
+    commands:
+      - echo "Pre-deployment checks for project-api-service"
+      - echo "Environment: staging"
+      - echo "Deploying project-api-service to staging"
+      - echo "Deployment completed successfully"
+      - echo "Health check: OK"
+    depends_on:
+      - lint
+      - test
+    when:
+      branch:
+        - main
+      event:
+        - push
+
+trigger:
+  branch:
+    - main
+    - develop
+  event:
+    - push
+    - pull_request
+EOF
+
+git add .
+git commit -m "Initial commit: Python API service pipeline composed from reusable steps"
+Deliverable: A .drone.yml file in project-api-service with setup, security-scan, install-dependencies, lint, test, and deploy-staging steps. Verify:
+
+python3 -c "import yaml; yaml.safe_load(open('.drone.yml')); print('Valid YAML: OK')"
+Expected output: Valid YAML: OK
+
+Subtask 3.3: Validate Both Pipelines Together
+cd ~/drone-templates-lab
+
+cat > validate-pipelines.py << 'EOF'
+#!/usr/bin/env python3
+"""Validate all .drone.yml pipeline files across project repositories."""
+
+import glob
+import sys
+import yaml
+
+def main():
+    files = sorted(glob.glob("repositories/*/.drone.yml"))
+    if not files:
+        print("No .drone.yml files found under repositories/")
+        sys.exit(1)
+
+    all_ok = True
+    for path in files:
+        try:
+            with open(path) as f:
+                data = yaml.safe_load(f)
+            step_names = [s["name"] for s in data.get("steps", [])]
+            print(f"PASS {path}: kind={data.get('kind')}, steps={step_names}")
+        except yaml.YAMLError as exc:
+            print(f"FAIL {path}: {exc}")
+            all_ok = False
+
+    sys.exit(0 if all_ok else 1)
+
+if __name__ == "__main__":
+    main()
+EOF
+
+python3 validate-pipelines.py
+Deliverable: Output showing PASS for both repositories/project-web-app/.drone.yml and repositories/project-api-service/.drone.yml, each listing its step names in order, with exit code 0.
+
+Expected Outcomes
+A version-controlled templates/ library of reusable Drone pipeline step blocks, backed by a registry file and a passing YAML validator
+Two independent project repositories (project-web-app and project-api-service), each with a complete, valid .drone.yml composed from the shared step patterns plus language-specific steps
+A working understanding of how to structure and validate reusable CI/CD pipeline components before wiring them into a live Drone server
+Troubleshooting
+Issue 1: validate-templates.py or validate-pipelines.py reports a YAML syntax error. Diagnostic hint: check indentation consistency (YAML is whitespace-sensitive) and confirm every - name: step entry aligns under steps: at the same indentation level; a common cause is mixing tabs and spaces.
+
+Issue 2: npm ci or pip install fails inside the pipeline description with a missing lockfile or requirements error. Diagnostic hint: verify that package.json (and, for real npm ci runs, a package-lock.json) or requirements.txt exists in the same directory as the .drone.yml referencing it, since Drone runs steps from the repository root by default.
+
+Conclusion
+In this lab, a reusable library of Drone CI/CD pipeline step definitions was built for common setup, security scanning, and staging deployment tasks, alongside language-specific build steps for Node.js and Python. These reusable components were then composed into two independent, fully valid project pipelines, and both the template library and the resulting pipeline files were verified programmatically using Python-based YAML validators. The lab demonstrated the core discipline behind Drone's template system â�� maintaining a single, consistent source of pipeline logic and assembling it predictably across multiple repositories â�� which is directly transferable to a live Drone server environment using the native kind: template feature.

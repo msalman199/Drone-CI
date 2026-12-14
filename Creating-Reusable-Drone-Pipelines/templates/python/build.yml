@@ -1,0 +1,21 @@
+# Reusable step block: Python install, lint, test
+steps:
+  - name: install-dependencies
+    image: python:3.9-slim
+    commands:
+      - echo "Installing Python dependencies for $${PROJECT_NAME}"
+      - pip install -r requirements.txt
+
+  - name: lint
+    image: python:3.9-slim
+    commands:
+      - echo "Running flake8 for $${PROJECT_NAME}"
+      - pip install flake8
+      - flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+
+  - name: test
+    image: python:3.9-slim
+    commands:
+      - echo "Running pytest for $${PROJECT_NAME}"
+      - pip install pytest
+      - pytest -v

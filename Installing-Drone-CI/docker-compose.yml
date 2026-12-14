@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data:/data
+      - ./logs:/var/log/drone
+    environment:
+      # Server settings
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      
+      # Database settings (SQLite for simplicity)
+      - DRONE_DATABASE_DRIVER=sqlite3
+      - DRONE_DATABASE_DATASOURCE=/data/database.sqlite
+      
+      # GitHub OAuth settings (replace with your values)
+      - DRONE_GITHUB_CLIENT_ID=Ov23liwuUirrESAYQGEi
+      - DRONE_GITHUB_CLIENT_SECRET=232ee0e173df61443674aa5681411fdbd6756a37
+      
+      # RPC settings
+      - DRONE_RPC_SECRET=${DRONE_RPC_SECRET}
+      
+      # User settings
+      - DRONE_USER_CREATE=username:msalman199,admin:true
+      
+      # Logging
+      - DRONE_LOGS_DEBUG=true
+      - DRONE_LOGS_TEXT=true
+      
+    restart: unless-stopped
+    networks:
+      - drone-network
+
+networks:
+  drone-network:
+    driver: bridge
