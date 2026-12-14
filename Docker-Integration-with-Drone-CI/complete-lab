@@ -1,0 +1,608 @@
+Lab 5: Docker Integration with Drone CI
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of Docker containerization in CI/CD pipelines
+Create and configure Dockerfiles for application containerization, including multi-stage builds
+Integrate Docker containers into Drone CI pipeline workflows
+Configure Drone CI to build, test, and push images to a container registry with proper authentication
+Build and verify multi-architecture Docker images using Docker Buildx
+Troubleshoot common Docker integration issues in Drone CI
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Git version control system
+Knowledge of YAML configuration files
+Understanding of CI/CD concepts and workflows
+Completion of previous Drone CI labs or equivalent experience
+Basic knowledge of containerization concepts
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux environment. The provided machine is bare metal with no pre-installed tools, so all required software is installed during the lab exercises. All tasks are performed on a single Linux machine; no additional virtual machines or remote hosts are required.
+
+No language-specific package managers are needed ahead of time â Node.js and its dependencies run inside Docker containers throughout this lab. The only host-level installations are Docker Engine, the Docker Buildx and Compose plugins, and standard Linux utilities, all installed in Task 1.
+
+Task 1: Environment Preparation and Tool Installation
+Subtask 1.1: Update System and Install Prerequisites
+# Update package repositories
+sudo apt update && sudo apt upgrade -y
+
+# Install essential tools
+sudo apt install -y curl wget git vim nano tree jq
+Subtask 1.2: Install Docker Engine and Buildx
+# Remove any old Docker installations
+sudo apt remove -y docker docker-engine docker.io containerd runc
+
+# Install Docker dependencies
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release
+
+# Add Docker's official GPG key
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+# Add Docker repository
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Update package index and install Docker, including buildx and compose plugins
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+
+# Verify Docker installation
+docker --version
+docker run hello-world
+
+# Verify Buildx plugin is available
+docker buildx version
+
+# Register QEMU emulators so Buildx can build for non-native architectures
+docker run --privileged --rm tonistiigi/binfmt --install all
+
+# Create and bootstrap a buildx builder that supports multi-platform output
+docker buildx create --name multiarch-builder --driver docker-container --use
+docker buildx inspect --bootstrap
+Deliverable / expected output: docker buildx inspect --bootstrap prints a builder summary showing Platforms: including at least linux/amd64 and linux/arm64. This confirms the host can emulate and build for multiple CPU architectures, which is required later in Task 3.
+
+Subtask 1.3: Install Drone CI Server
+mkdir -p ~/drone-lab
+cd ~/drone-lab
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - drone-data:/data
+    environment:
+      - DRONE_GITHUB_CLIENT_ID=your-github-client-id
+      - DRONE_GITHUB_CLIENT_SECRET=your-github-client-secret
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    restart: unless-stopped
+    depends_on:
+      - drone-server
+
+volumes:
+  drone-data:
+EOF
+
+docker compose up -d
+docker compose ps
+Deliverable / expected output: docker compose ps shows drone-server and drone-runner both in a running state. This is the control plane the .drone.yml pipelines created later would execute against in a full GitHub-integrated setup.
+
+Subtask 1.4: Create Sample Application
+mkdir -p ~/drone-docker-app
+cd ~/drone-docker-app
+git init
+
+cat > package.json << 'EOF'
+{
+  "name": "drone-docker-app",
+  "version": "1.0.0",
+  "description": "Sample Node.js app for Drone CI Docker integration",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Drone CI Docker Integration!',
+    timestamp: new Date().toISOString(),
+    version: '1.0.0'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'healthy',
+    uptime: process.uptime()
+  });
+});
+
+const server = app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+
+module.exports = { app, server };
+EOF
+
+cat > test.js << 'EOF'
+const fs = require('fs');
+
+function runTests() {
+  console.log('Running application tests...');
+
+  const tests = [
+    {
+      name: 'Package.json exists',
+      test: () => require('./package.json').name === 'drone-docker-app'
+    },
+    {
+      name: 'Server.js exists',
+      test: () => fs.existsSync('./server.js')
+    },
+    {
+      name: 'Express dependency check',
+      test: () => {
+        try {
+          require('express');
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+    }
+  ];
+
+  let passed = 0;
+  let failed = 0;
+
+  tests.forEach(test => {
+    try {
+      if (test.test()) {
+        console.log(`PASS: ${test.name}`);
+        passed++;
+      } else {
+        console.log(`FAIL: ${test.name}`);
+        failed++;
+      }
+    } catch (error) {
+      console.log(`FAIL: ${test.name} - Error: ${error.message}`);
+      failed++;
+    }
+  });
+
+  console.log(`\nTest Results: ${passed} passed, ${failed} failed`);
+
+  if (failed > 0) {
+    process.exit(1);
+  } else {
+    console.log('All tests passed!');
+    process.exit(0);
+  }
+}
+
+runTests();
+EOF
+
+cat > README.md << 'EOF'
+# Drone CI Docker Integration Lab
+
+Sample Node.js application used to demonstrate Docker integration with Drone CI.
+
+## Endpoints
+
+- `GET /` - Main application endpoint
+- `GET /health` - Health check endpoint
+
+## Running the Application
+
+npm install
+npm start
+
+## Running Tests
+
+npm test
+EOF
+
+git add .
+git commit -m "Initial commit: Sample Node.js application"
+Deliverable / expected output: Running node test.js locally (or inside a node:18-alpine container, as done in Task 2) prints three PASS lines and All tests passed! with exit code 0.
+
+Task 2: Containerize the Application and Build a Pipeline
+Subtask 2.1: Create Dockerfile, .dockerignore, and Verify the Build
+cd ~/drone-docker-app
+
+cat > Dockerfile << 'EOF'
+# Build stage
+FROM node:18-alpine AS builder
+
+WORKDIR /usr/src/app
+
+COPY package*.json ./
+RUN npm install
+
+COPY . .
+
+RUN node test.js
+
+# Production stage
+FROM node:18-alpine AS production
+
+WORKDIR /usr/src/app
+
+COPY package*.json ./
+RUN npm install --omit=dev && npm cache clean --force
+
+COPY --from=builder /usr/src/app/server.js ./
+COPY --from=builder /usr/src/app/package.json ./
+
+RUN addgroup -g 1001 -S nodejs && \
+    adduser -S nodejs -u 1001 && \
+    chown -R nodejs:nodejs /usr/src/app
+
+USER nodejs
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD node -e "require('http').get('http://localhost:3000/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) }).on('error', () => process.exit(1))"
+
+CMD ["npm", "start"]
+EOF
+
+cat > .dockerignore << 'EOF'
+node_modules
+npm-debug.log
+.git
+.gitignore
+README.md
+.env
+.nyc_output
+coverage
+.drone.yml
+docker-compose.yml
+EOF
+
+# Build the image
+docker build -t drone-docker-app:latest .
+
+# Verify the image was created
+docker images | grep drone-docker-app
+
+# Run the container locally for testing
+docker run -d --name test-app -p 3001:3000 drone-docker-app:latest
+sleep 5
+
+curl http://localhost:3001/
+curl http://localhost:3001/health
+
+docker logs test-app
+
+docker stop test-app
+docker rm test-app
+Deliverable / expected output: docker build completes successfully (the RUN node test.js line in the builder stage causes the build to fail if tests fail, proving tests are enforced at build time). curl http://localhost:3001/health returns JSON like {"status":"healthy","uptime":5.02}.
+
+Subtask 2.2: Create the Core Drone Pipeline with Registry Authentication
+Drone's official plugins/docker image pushes images by reading registry credentials from Drone secrets, which are injected as plugin settings using the from_secret syntax. Secrets are never stored in plain text in .drone.yml. For this lab, register the secrets against the local Drone server so the syntax and workflow are demonstrated end to end.
+
+# Register a Docker Hub username and password as Drone secrets (example values)
+# In a real project, run this against your actual Drone server/repo using the drone CLI:
+#   drone secret add --repository your-org/drone-docker-app --name docker_username --data "your-dockerhub-username"
+#   drone secret add --repository your-org/drone-docker-app --name docker_password --data "your-dockerhub-password-or-token"
+#
+# For AWS ECR:
+#   drone secret add --repository your-org/drone-docker-app --name docker_username --data "AWS"
+#   drone secret add --repository your-org/drone-docker-app --name docker_password --data "$(aws ecr get-login-password --region us-east-1)"
+#
+# For Google Container Registry (GCR), the "username" is _json_key and the "password"
+# is the full contents of a service-account JSON key file:
+#   drone secret add --repository your-org/drone-docker-app --name docker_username --data "_json_key"
+#   drone secret add --repository your-org/drone-docker-app --name docker_password --data "$(cat gcr-service-account.json)"
+
+cd ~/drone-docker-app
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: docker-integration-pipeline
+
+steps:
+  # Step 1: Install dependencies and run tests
+  - name: test
+    image: node:18-alpine
+    commands:
+      - npm install
+      - npm test
+    when:
+      event:
+        - push
+        - pull_request
+
+  # Step 2: Build and push image to Docker Hub
+  - name: build-and-push-dockerhub
+    image: plugins/docker
+    settings:
+      repo: your-dockerhub-username/drone-docker-app
+      tags:
+        - latest
+        - ${DRONE_COMMIT_SHA:0:8}
+      dockerfile: Dockerfile
+      username:
+        from_secret: docker_username
+      password:
+        from_secret: docker_password
+    depends_on:
+      - test
+    when:
+      event:
+        - push
+      branch:
+        - main
+        - master
+
+  # Step 2b (reference only): Build and push to AWS ECR instead of Docker Hub
+  # - name: build-and-push-ecr
+  #   image: plugins/ecr
+  #   settings:
+  #     access_key:
+  #       from_secret: aws_access_key_id
+  #     secret_key:
+  #       from_secret: aws_secret_access_key
+  #     repo: 123456789012.dkr.ecr.us-east-1.amazonaws.com/drone-docker-app
+  #     region: us-east-1
+  #     tags:
+  #       - latest
+  #       - ${DRONE_COMMIT_SHA:0:8}
+
+  # Step 3: Security scan
+  - name: security-scan
+    image: aquasec/trivy:latest
+    commands:
+      - trivy image --exit-code 0 --severity HIGH,CRITICAL your-dockerhub-username/drone-docker-app:latest
+    depends_on:
+      - build-and-push-dockerhub
+    when:
+      event:
+        - push
+      branch:
+        - main
+        - master
+
+  # Step 4: Deploy (simulation)
+  - name: deploy
+    image: alpine:latest
+    commands:
+      - echo "Deploying application..."
+      - echo "Docker image your-dockerhub-username/drone-docker-app:${DRONE_COMMIT_SHA:0:8} ready for deployment"
+      - echo "Deployment completed successfully"
+    depends_on:
+      - security-scan
+    when:
+      event:
+        - push
+      branch:
+        - main
+        - master
+EOF
+
+git add .drone.yml Dockerfile .dockerignore
+git commit -m "Add Dockerfile and Drone pipeline with registry authentication"
+Deliverable / concrete check: Open .drone.yml and confirm the build-and-push-dockerhub step uses from_secret: docker_username / from_secret: docker_password rather than literal credentials. Run git log --oneline -1 and confirm the commit is present. This file is the deliverable that demonstrates authenticated registry push configuration for both Docker Hub and, in the commented block, AWS ECR.
+
+Task 3: Simulate the Pipeline Locally and Build Multi-Architecture Images
+Since this lab environment has no GitHub webhook integration, pipeline execution is simulated locally using the same Docker commands Drone's plugins would run. This lets you validate every stage of .drone.yml without a live Git remote.
+
+Subtask 3.1: Simulate the Core Pipeline End to End
+cd ~/drone-docker-app
+
+cat > simulate-pipeline.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "=== Drone CI Docker Integration Pipeline Simulation ==="
+echo "Pipeline: docker-integration-pipeline"
+echo "Commit: $(git rev-parse --short HEAD)"
+echo "Branch: $(git branch --show-current)"
+echo ""
+
+echo "Step 1/4: Running tests..."
+docker run --rm -v "$(pwd)":/app -w /app node:18-alpine sh -c "npm install && npm test"
+echo "Tests passed"
+echo ""
+
+echo "Step 2/4: Building Docker image..."
+docker build -t drone-docker-app:latest .
+echo "Docker image built successfully"
+echo ""
+
+echo "Step 3/4: Running security scan..."
+if command -v trivy >/dev/null 2>&1; then
+  trivy image --exit-code 0 --severity HIGH,CRITICAL drone-docker-app:latest
+else
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    aquasec/trivy:latest image --exit-code 0 --severity HIGH,CRITICAL drone-docker-app:latest
+fi
+echo "Security scan completed"
+echo ""
+
+echo "Step 4/4: Deploying application (simulated)..."
+COMMIT_SHA=$(git rev-parse --short HEAD)
+echo "Deploying Docker image drone-docker-app:${COMMIT_SHA}"
+echo "Deployment completed successfully"
+echo ""
+
+echo "=== Pipeline Execution Completed Successfully ==="
+EOF
+
+chmod +x simulate-pipeline.sh
+./simulate-pipeline.sh
+Deliverable / expected output: The script exits with status 0 and prints === Pipeline Execution Completed Successfully === after all four steps report success, mirroring the .drone.yml step order (test, build, scan, deploy).
+
+Subtask 3.2: Build and Verify a Multi-Architecture Image with Buildx
+Multi-architecture builds are validated with the multiarch-builder created in Subtask 1.2, using Buildx's own build log and manifest inspection rather than imagetools inspect, which only works against images that have been pushed to a registry. To keep this exercise fully local (no registry credentials required), the image is built with --load for a single native platform to prove runtime correctness, and separately built with --platform for multiple architectures with output written to disk so the manifest can be inspected directly.
+
+cd ~/drone-docker-app
+
+cat > simulate-multiarch-pipeline.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "=== Multi-Architecture Build Simulation ==="
+echo ""
+
+echo "Step 1/3: Confirm buildx builder is available"
+docker buildx use multiarch-builder
+docker buildx inspect --bootstrap
+echo ""
+
+echo "Step 2/3: Build for linux/amd64 and linux/arm64, exporting to an OCI tarball"
+mkdir -p ./buildx-output
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  --tag drone-docker-app:multiarch-test \
+  --output type=oci,dest=./buildx-output/drone-docker-app-multiarch.tar \
+  .
+echo "Multi-platform build completed and exported to ./buildx-output/drone-docker-app-multiarch.tar"
+echo ""
+
+echo "Step 3/3: Verify both platforms are present in the exported image index"
+mkdir -p ./buildx-output/extracted
+tar -xf ./buildx-output/drone-docker-app-multiarch.tar -C ./buildx-output/extracted
+echo "Platforms found in image index:"
+jq -r '.manifests[].platform | "\(.os)/\(.architecture)"' ./buildx-output/extracted/index.json
+echo ""
+echo "=== Multi-Architecture Build Verified ==="
+EOF
+
+chmod +x simulate-multiarch-pipeline.sh
+./simulate-multiarch-pipeline.sh
+Deliverable / expected output: The final jq command prints two lines, linux/amd64 and linux/arm64, read directly from the OCI image index (index.json) that Buildx produced. This is a verifiable, registry-independent proof that both platforms were built, replacing the invalid docker buildx imagetools inspect call against a local-only image.
+
+Additionally, confirm the image runs correctly on the host's native platform by loading a single-platform build into the local Docker image store (--load does not support multiple platforms at once, which is expected Buildx behavior):
+
+docker buildx build \
+  --platform linux/amd64 \
+  --tag drone-docker-app:amd64-test \
+  --load \
+  .
+
+docker run -d --name multiarch-check -p 3003:3000 drone-docker-app:amd64-test
+sleep 5
+curl http://localhost:3003/health
+docker stop multiarch-check
+docker rm multiarch-check
+Deliverable / expected output: curl http://localhost:3003/health returns {"status":"healthy",...}, confirming the amd64-targeted image is not just structurally correct but actually runs.
+
+Subtask 3.3: Add the Multi-Architecture Step to the Drone Pipeline
+With local verification complete, add a corresponding step to .drone.yml using the official multi-platform Docker plugin pattern. This step relies on the Drone Docker runner's built-in Docker daemon access (via the plugins/docker image, which manages its own buildx-enabled daemon) rather than manually wiring a docker:dind service, avoiding the fragile socket-mount and dockerd-entrypoint.sh startup pattern.
+
+cd ~/drone-docker-app
+
+cat >> .drone.yml << 'EOF'
+
+  # Step 5: Multi-architecture build and push
+  - name: build-multiarch
+    image: plugins/docker
+    settings:
+      repo: your-dockerhub-username/drone-docker-app
+      tags:
+        - latest
+        - ${DRONE_COMMIT_SHA:0:8}
+      dockerfile: Dockerfile
+      platforms:
+        - linux/amd64
+        - linux/arm64
+      username:
+        from_secret: docker_username
+      password:
+        from_secret: docker_password
+    depends_on:
+      - deploy
+    when:
+      event:
+        - push
+      branch:
+        - main
+        - master
+EOF
+
+git add .drone.yml simulate-pipeline.sh simulate-multiarch-pipeline.sh
+git commit -m "Add multi-architecture build step and local simulation scripts"
+Once this pipeline runs on a real Drone server against a real registry, the equivalent verification command becomes valid because the image is fully qualified and pushed:
+
+# Only valid AFTER the image has been pushed to a real registry by the pipeline above
+docker buildx imagetools inspect your-dockerhub-username/drone-docker-app:latest
+Deliverable / expected output: git log --oneline -1 shows the commit adding the multi-architecture step. The .drone.yml file now contains a build-multiarch step with a platforms list under plugins/docker settings and from_secret-based credentials, and the lab's local scripts (simulate-multiarch-pipeline.sh) independently prove both target platforms build correctly without depending on a registry.
+
+Task 4: Cleanup
+cd ~/drone-docker-app
+
+cat > cleanup-lab.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Cleaning Up Lab Resources ==="
+
+docker stop test-app multiarch-check staging-app 2>/dev/null || true
+docker rm test-app multiarch-check staging-app 2>/dev/null || true
+
+docker buildx rm multiarch-builder 2>/dev/null || true
+
+rm -rf ./buildx-output
+
+cd ~/drone-lab && docker compose down 2>/dev/null || true
+
+echo "=== Cleanup Complete ==="
+EOF
+
+chmod +x cleanup-lab.sh
+echo "Cleanup script created. Run ./cleanup-lab.sh when finished with the lab."
+Deliverable / expected output: After running ./cleanup-lab.sh, docker ps -a no longer lists test-app, multiarch-check, or staging-app, and docker buildx ls no longer lists multiarch-builder.
+
+Expected Outcomes
+A working Dockerfile using a multi-stage build that runs the application's test suite as part of the image build itself
+A complete .drone.yml pipeline that tests, builds, security-scans, and deploys an image, with registry credentials correctly supplied via Drone secrets (from_secret) for both Docker Hub and ECR-style registries
+A verified multi-architecture image build (linux/amd64 and linux/arm64) confirmed through direct inspection of the OCI image index rather than an invalid local imagetools inspect call
+Conclusion
+In this lab, students built a complete Docker-integrated Drone CI workflow starting from a bare Linux machine: installing Docker and Buildx, containerizing a Node.js application with a multi-stage Dockerfile that enforces tests at build time, and authoring a .drone.yml pipeline that authenticates to a container registry using Drone secrets rather than hardcoded credentials. Students also learned why docker buildx imagetools inspect cannot be used against locally built images, and instead verified multi-architecture builds correctly by exporting the OCI image index with docker buildx build --output type=oci and inspecting its manifest list directly with jq. By simulating each pipeline stage locally with the same Docker and Buildx commands the Drone plugins execute internally, students gained a registry-independent, fully reproducible way to validate CI/CD logic before ever connecting a real Git remote. Going forward, students should connect this pipeline to an actual GitHub repository and Drone server, register real registry credentials as Drone secrets, and extend the multi-architecture step to push to a live registry so that docker buildx imagetools inspect can be used for final production verification.

@@ -1,0 +1,612 @@
+Lab 10: Automating Rollbacks with Drone CI
+Objectives
+By the end of this lab, students will be able to:
+
+Configure a real, self-hosted Drone CI server and connect it to a Git repository through Drone's webhook-based activation workflow
+Implement rollback procedures using Drone CI pipeline configurations with conditional (when: status) steps
+Trigger an actual pipeline execution through the Drone UI/API and observe build steps, logs, and status transitions
+Test and validate rollback functionality by forcing a deployment failure and confirming automatic recovery
+Build a monitoring script that logs health checks and rollback events for post-incident review
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of CI/CD concepts and pipeline stages
+Familiarity with YAML syntax and configuration files
+Working knowledge of Git (init, commit, remote, push)
+Understanding of Docker containers and basic containerization concepts
+Experience with Linux command line operations
+Basic knowledge of REST APIs and web applications
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated environment. The provided Linux machine is bare metal with no pre-installed tools, so you will need to install all required tools during the lab exercises.
+
+Because this is an isolated lab environment without a public IP/domain and without access to GitHub OAuth app registration, this lab uses Gitea as a self-hosted Git server running alongside Drone. This gives you a genuine, fully functional Drone + Git webhook integration entirely inside your lab machine â�� Drone will really receive a webhook, really queue a build, and really execute it through the Drone runner, and you will watch it happen in the Drone UI. This is the standard technique for demonstrating real Drone CI/Git integration in an offline or firewalled lab environment.
+
+Install prerequisites:
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y curl wget git vim nano unzip jq
+
+# Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+docker --version
+
+# Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+docker-compose --version
+
+# Drone CLI
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz | tar zx
+sudo install -t /usr/local/bin drone
+drone --version
+Task 1: Stand Up Gitea + Drone and Connect Them via a Real Webhook
+Subtask 1.1: Launch Gitea (Git server) and Drone (CI server + runner)
+mkdir -p ~/drone-rollback-lab
+cd ~/drone-rollback-lab
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  gitea:
+    image: gitea/gitea:1.21
+    container_name: gitea
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__server__DOMAIN=localhost
+      - GITEA__server__ROOT_URL=http://localhost:3001/
+      - GITEA__server__HTTP_PORT=3000
+    volumes:
+      - gitea-data:/data
+    ports:
+      - "3001:3000"
+      - "2222:22"
+    restart: unless-stopped
+
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - drone-data:/data
+    environment:
+      - DRONE_GITEA_SERVER=http://gitea:3000
+      - DRONE_GITEA_CLIENT_ID=${DRONE_GITEA_CLIENT_ID}
+      - DRONE_GITEA_CLIENT_SECRET=${DRONE_GITEA_CLIENT_SECRET}
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+      - DRONE_LOGS_DEBUG=true
+    depends_on:
+      - gitea
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    depends_on:
+      - drone-server
+    restart: unless-stopped
+
+volumes:
+  gitea-data:
+  drone-data:
+EOF
+
+docker-compose up -d gitea
+sleep 20
+docker-compose ps
+Open http://<lab-ip>:3001 in a browser (or use curl if headless) and complete the Gitea install wizard using default settings, then create an admin account admin / Password123!.
+
+Subtask 1.2: Register a Gitea OAuth application for Drone
+Gitea must issue Drone an OAuth client ID/secret so Drone can authenticate and register real webhooks on your repository.
+
+# Log in to Gitea as admin, then go to:
+# Settings -> Applications -> Create OAuth2 Application
+# Name: drone
+# Redirect URI: http://localhost:8080/login
+#
+# Gitea will display a Client ID and Client Secret. Export them:
+
+export DRONE_GITEA_CLIENT_ID="paste-client-id-here"
+export DRONE_GITEA_CLIENT_SECRET="paste-client-secret-here"
+
+# Persist for docker-compose and restart Drone with real credentials
+cat >> ~/.bashrc << EOF
+export DRONE_GITEA_CLIENT_ID="${DRONE_GITEA_CLIENT_ID}"
+export DRONE_GITEA_CLIENT_SECRET="${DRONE_GITEA_CLIENT_SECRET}"
+EOF
+
+cd ~/drone-rollback-lab
+docker-compose up -d drone-server drone-runner
+sleep 15
+docker-compose ps
+Deliverable / expected result: docker-compose ps shows gitea, drone-server, and drone-runner all in an Up state. Visiting http://<lab-ip>:8080 shows the Drone login page and clicking "Login" successfully redirects through Gitea OAuth and lands on the Drone dashboard as admin.
+
+Subtask 1.3: Create a real Git repository and activate it in Drone
+# Create the repo in Gitea via API (replace USER/PASS with your admin credentials)
+curl -X POST "http://localhost:3001/api/v1/user/repos" \
+  -u admin:Password123! \
+  -H "Content-Type: application/json" \
+  -d '{"name":"sample-rollback-app","private":false,"auto_init":true}'
+
+# Clone it locally
+cd ~/drone-rollback-lab
+git clone http://admin:Password123!@localhost:3001/admin/sample-rollback-app.git
+cd sample-rollback-app
+Now activate the repository inside Drone so it registers a webhook automatically:
+
+# Log in via the Drone CLI using a token copied from the Drone UI (User Settings -> Token)
+export DRONE_SERVER=http://localhost:8080
+export DRONE_TOKEN="paste-token-from-drone-ui"
+
+drone repo ls
+drone repo enable admin/sample-rollback-app
+drone repo info admin/sample-rollback-app
+Deliverable / expected result: drone repo info admin/sample-rollback-app shows "Visibility": "public" and "Trusted": false with an active field of true. In Gitea, navigating to the repo's Settings > Webhooks page shows a webhook automatically created by Drone pointing at http://drone-server/hook. This proves a genuine Drone-to-Git webhook integration exists, not a simulated one.
+
+Task 2: Build the Application and a Rollback-Aware Pipeline
+Subtask 2.1: Add the sample application
+cd ~/drone-rollback-lab/sample-rollback-app
+
+cat > package.json << 'EOF'
+{
+  "name": "sample-rollback-app",
+  "version": "1.0.0",
+  "description": "Sample app for testing rollbacks",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo \"Running tests...\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Sample App!',
+    version: process.env.APP_VERSION || '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy', uptime: process.uptime() });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+cat > deploy.sh << 'EOF'
+#!/bin/bash
+set -e
+APP_NAME="sample-rollback-app"
+VERSION=${1:-"latest"}
+
+echo "Deploying ${APP_NAME} version ${VERSION}..."
+docker build -t ${APP_NAME}:${VERSION} .
+
+docker stop ${APP_NAME}-current 2>/dev/null || true
+docker rm ${APP_NAME}-current 2>/dev/null || true
+
+docker run -d \
+  --name ${APP_NAME}-current \
+  -p 8081:3000 \
+  -e APP_VERSION=${VERSION} \
+  ${APP_NAME}:${VERSION}
+
+sleep 5
+
+if curl -f http://localhost:8081/health > /dev/null 2>&1; then
+  echo "Deployment successful!"
+  docker tag ${APP_NAME}:${VERSION} ${APP_NAME}:stable
+  exit 0
+else
+  echo "Deployment failed - health check failed"
+  exit 1
+fi
+EOF
+
+cat > rollback.sh << 'EOF'
+#!/bin/bash
+set -e
+APP_NAME="sample-rollback-app"
+
+echo "Starting rollback procedure..."
+docker stop ${APP_NAME}-current 2>/dev/null || true
+docker rm ${APP_NAME}-current 2>/dev/null || true
+
+if docker images ${APP_NAME}:stable -q | grep -q .; then
+  echo "Rolling back to stable version..."
+  docker run -d \
+    --name ${APP_NAME}-current \
+    -p 8081:3000 \
+    -e APP_VERSION=stable \
+    ${APP_NAME}:stable
+
+  sleep 5
+
+  if curl -f http://localhost:8081/health > /dev/null 2>&1; then
+    echo "Rollback successful!"
+    exit 0
+  else
+    echo "Rollback failed - health check failed"
+    exit 1
+  fi
+else
+  echo "No stable version found for rollback"
+  exit 1
+fi
+EOF
+
+chmod +x deploy.sh rollback.sh
+Subtask 2.2: Write the .drone.yml pipeline with conditional rollback
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: deployment-with-rollback
+
+steps:
+  - name: build
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    commands:
+      - docker build -t sample-rollback-app:${DRONE_BUILD_NUMBER} .
+      - docker tag sample-rollback-app:${DRONE_BUILD_NUMBER} sample-rollback-app:latest
+
+  - name: test
+    image: node:16-alpine
+    commands:
+      - npm install
+      - npm test
+
+  - name: deploy
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    commands:
+      - apk add --no-cache curl
+      - chmod +x deploy.sh
+      - ./deploy.sh ${DRONE_BUILD_NUMBER}
+    depends_on:
+      - build
+      - test
+
+  - name: health-check
+    image: alpine:latest
+    commands:
+      - apk add --no-cache curl
+      - sleep 10
+      - curl -f http://localhost:8081/health || exit 1
+      - echo "Health check passed"
+    depends_on:
+      - deploy
+
+  - name: rollback
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    commands:
+      - apk add --no-cache curl
+      - chmod +x rollback.sh
+      - ./rollback.sh
+      - echo "Rollback completed"
+    depends_on:
+      - deploy
+    when:
+      status:
+        - failure
+
+  - name: notify
+    image: alpine:latest
+    commands:
+      - |
+        if [ "$${DRONE_BUILD_STATUS}" = "success" ]; then
+          echo "Deployment successful for build $${DRONE_BUILD_NUMBER}"
+        else
+          echo "Deployment failed for build $${DRONE_BUILD_NUMBER}, rollback initiated"
+        fi
+    depends_on:
+      - health-check
+      - rollback
+    when:
+      status:
+        - success
+        - failure
+
+volumes:
+  - name: docker-sock
+    host:
+      path: /var/run/docker.sock
+
+trigger:
+  branch:
+    - main
+  event:
+    - push
+EOF
+Deliverable / expected result: A working .drone.yml in the repository root, syntactically valid. Confirm this locally before pushing:
+
+drone jsonnet --stream 2>/dev/null || true
+drone lint .drone.yml
+Expected output ends with Success (no YAML/schema errors reported by drone lint).
+
+Task 3: Push to Gitea, Watch the Real Pipeline Run in Drone, and Prove Rollback Works
+Subtask 3.1: Commit and push to trigger a real webhook-driven build
+cd ~/drone-rollback-lab/sample-rollback-app
+git add .
+git commit -m "Add app, deploy/rollback scripts, and Drone pipeline"
+git push origin main
+Because the repository is activated in Drone (Task 1.3), this git push fires Gitea's webhook to http://drone-server/hook, and Drone immediately queues and starts a real build.
+
+# Watch it from the CLI:
+drone build ls admin/sample-rollback-app
+
+# Stream the live logs of the most recent build:
+LATEST=$(drone build ls admin/sample-rollback-app --format "{{.Number}}" | head -n1)
+drone build logs admin/sample-rollback-app $LATEST
+Deliverable / expected result: drone build ls lists a build with status success and the correct commit SHA/message. In the Drone web UI (http://<lab-ip>:8080/admin/sample-rollback-app), you can click into this build and see each pipeline step (build, test, deploy, health-check, notify) with green checkmarks and real container logs, and rollback shown as skipped (since it only runs when: status: failure). Separately, curl http://localhost:8081/health returns {"status":"healthy", ...}.
+
+Subtask 3.2: Force a real failure and confirm Drone runs the rollback step
+Introduce a genuine health-check failure, commit it, and push again so Drone executes an actual failing pipeline and its conditional rollback step â�� not a local simulation.
+
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Failing App!',
+    version: process.env.APP_VERSION || '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.status(500).json({ status: 'unhealthy', error: 'Simulated failure' });
+});
+
+app.listen(port, () => {
+  console.log(`Failing server running on port ${port}`);
+});
+EOF
+
+git add .
+git commit -m "Introduce failing health check to test rollback"
+git push origin main
+
+# Poll Drone for the new build
+sleep 5
+LATEST=$(drone build ls admin/sample-rollback-app --format "{{.Number}}" | head -n1)
+drone build info admin/sample-rollback-app $LATEST
+drone build logs admin/sample-rollback-app $LATEST
+Deliverable / expected result: drone build info reports the overall build status: failure, but the pipeline log for step rollback shows it actually executed (status success) and printed Rollback completed, while health-check shows failure. This is direct proof that Drone's when: status: failure conditional correctly triggered a real rollback step inside a real Drone-executed pipeline. Confirm the running application has reverted:
+
+curl http://localhost:8081/
+curl http://localhost:8081/health
+Expected output shows "message":"Hello from Sample App!" and {"status":"healthy", ...} â�� i.e., traffic is back on the last stable image, not the broken one, even though the broken commit is what triggered the build.
+
+Subtask 3.3: Restore the working version and add rollback monitoring
+Fix the app, push a clean build, then add a monitoring script that watches deployments and logs rollback events for later audit.
+
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Sample App!',
+    version: process.env.APP_VERSION || '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy', uptime: process.uptime() });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+EOF
+
+git add .
+git commit -m "Restore healthy application"
+git push origin main
+sleep 15
+curl http://localhost:8081/health
+Now create the monitoring script:
+
+cat > monitor-rollbacks.sh << 'EOF'
+#!/bin/bash
+#
+# monitor-rollbacks.sh
+# Watches the deployed application's health endpoint, detects rollback
+# events, and logs everything with timestamps for post-incident review.
+
+LOG_FILE="rollback-monitor.log"
+APP_URL="http://localhost:8081"
+MAX_ATTEMPTS=30
+POLL_INTERVAL=5
+
+log_message() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+check_health() {
+  curl -sf "${APP_URL}/health" > /dev/null 2>&1
+  return $?
+}
+
+get_current_version() {
+  curl -s "${APP_URL}/" 2>/dev/null | grep -o '"version":"[^"]*"' | cut -d'"' -f4
+}
+
+# Waits for the app to become healthy after a fresh deployment.
+# Returns 0 on success, 1 if it never becomes healthy.
+monitor_deployment() {
+  local attempt=1
+  log_message "Starting deployment monitoring..."
+
+  while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+    if check_health; then
+      local version
+      version=$(get_current_version)
+      log_message "Health check passed - Version: ${version:-unknown} (Attempt: $attempt)"
+      return 0
+    fi
+    log_message "Health check failed (Attempt: $attempt)"
+    sleep "$POLL_INTERVAL"
+    attempt=$((attempt + 1))
+  done
+
+  log_message "Health check failed after $MAX_ATTEMPTS attempts"
+  return 1
+}
+
+# Detects a rollback in progress (app currently unhealthy) and confirms
+# recovery once the rollback step has redeployed the stable image.
+monitor_rollback() {
+  log_message "Rollback detected, monitoring recovery..."
+
+  if monitor_deployment; then
+    local version
+    version=$(get_current_version)
+    log_message "Rollback successful - Current version: ${version:-unknown}"
+    return 0
+  else
+    log_message "CRITICAL: Rollback did not restore a healthy application"
+    return 1
+  fi
+}
+
+# Continuously polls the application; if it goes unhealthy it assumes a
+# rollback is in progress and hands off to monitor_rollback.
+run_watch_loop() {
+  local cycles=${1:-6}
+  local i=1
+
+  log_message "=== Starting rollback watch loop (${cycles} cycles) ==="
+
+  while [ "$i" -le "$cycles" ]; do
+    if check_health; then
+      local version
+      version=$(get_current_version)
+      log_message "Cycle $i: application healthy (version: ${version:-unknown})"
+    else
+      log_message "Cycle $i: application unhealthy, entering rollback monitor"
+      if monitor_rollback; then
+        log_message "Cycle $i: recovery confirmed"
+      else
+        log_message "Cycle $i: recovery FAILED - manual intervention required"
+      fi
+    fi
+    sleep "$POLL_INTERVAL"
+    i=$((i + 1))
+  done
+
+  log_message "=== Watch loop complete ==="
+}
+
+main() {
+  : > "$LOG_FILE"
+  log_message "Rollback monitor started for ${APP_URL}"
+
+  if ! command -v curl > /dev/null 2>&1; then
+    log_message "ERROR: curl is required but not installed"
+    exit 1
+  fi
+
+  run_watch_loop 6
+
+  log_message "Final status check:"
+  if check_health; then
+    local version
+    version=$(get_current_version)
+    log_message "Application is healthy at exit - version: ${version:-unknown}"
+    exit 0
+  else
+    log_message "Application is UNHEALTHY at exit"
+    exit 1
+  fi
+}
+
+main "$@"
+EOF
+
+chmod +x monitor-rollbacks.sh
+./monitor-rollbacks.sh
+Deliverable / expected result: rollback-monitor.log is created in the working directory and contains timestamped entries such as:
+
+[2024-01-15 10:22:01] Rollback monitor started for http://localhost:8081
+[2024-01-15 10:22:01] Cycle 1: application healthy (version: 1)
+[2024-01-15 10:22:06] Cycle 2: application healthy (version: 1)
+...
+[2024-01-15 10:22:31] Final status check:
+[2024-01-15 10:22:31] Application is healthy at exit - version: 1
+The script exits with code 0 when the application is healthy at completion, and code 1 if it is not â�� making it suitable for use as a post-deployment gate in future pipeline steps.
+
+Expected Outcomes
+A working self-hosted Gitea + Drone CI stack where pushing a real commit fires a real webhook, which Drone uses to queue and execute an actual pipeline build visible step-by-step in the Drone UI
+A .drone.yml pipeline demonstrating conditional rollback logic (when: status: failure) that was proven, via an actual failing build, to redeploy the last stable image automatically
+A reusable monitor-rollbacks.sh script that logs health status and rollback recovery events with timestamps for auditability
+Lab Cleanup
+cd ~/drone-rollback-lab
+docker stop sample-rollback-app-current 2>/dev/null || true
+docker rm sample-rollback-app-current 2>/dev/null || true
+docker-compose down -v
+Validation Checklist
+Before concluding this lab, confirm all of the following:
+
+docker-compose ps previously showed gitea, drone-server, and drone-runner all Up
+Gitea's repository webhook settings page showed a webhook automatically registered by Drone
+drone repo info admin/sample-rollback-app reported the repository as active
+drone build ls admin/sample-rollback-app listed at least one build with status success triggered by a real git push
+The Drone UI displayed the build, test, deploy, health-check, and notify steps with real logs for that build
+A forced failing commit produced a build with overall status failure while the rollback step itself completed successfully and printed Rollback completed
+After the failing build, curl http://localhost:8081/health returned a healthy response, confirming the rollback restored service
+rollback-monitor.log exists and contains at least one healthy status entry with a timestamp and version number
+Conclusion
+In this lab, you built a genuine end-to-end rollback automation pipeline rather than a locally simulated one: a self-hosted Gitea server and Drone CI instance were wired together through a real OAuth-backed webhook, so that every git push triggered an actual Drone build executed by a real Docker runner. You wrote a .drone.yml pipeline with conditional when: status: failure steps, proved through a deliberately broken commit that Drone detects the failure and executes the rollback step for real, and confirmed the application was restored to its last stable image by querying its live health endpoint. Finally, you implemented a monitoring script that logs deployment health and rollback recovery events with timestamps, giving you a durable audit trail for future incidents. You now have hands-on experience configuring, triggering, and verifying automated rollback behavior in a real CI/CD system, a core skill for building resilient deployment pipelines in production environments.
