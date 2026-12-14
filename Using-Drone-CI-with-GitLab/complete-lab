@@ -1,0 +1,688 @@
+Lab 11: Using Drone CI with GitLab
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Install and configure Drone CI server on a Linux machine
+Set up GitLab integration with Drone CI for automated pipeline execution
+Create and configure Drone CI pipelines using .drone.yml files
+Connect Drone CI to GitLab repositories for continuous integration
+Trigger automated builds and deployments on GitLab commits
+Monitor and troubleshoot Drone CI pipeline executions
+Understand the workflow between GitLab webhooks and Drone CI
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Git version control and GitLab
+Familiarity with Linux command line operations
+Knowledge of YAML file structure and syntax
+Understanding of CI/CD concepts and pipeline workflows
+Basic Docker knowledge (containers will be used for Drone CI)
+A GitLab account (free GitLab.com account is sufficient)
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided Linux machine is bare metal with no pre-installed tools, so you will need to install all required tools during the lab following the step-by-step instructions provided.
+
+Task 1: Install and Configure Required Tools
+Subtask 1.1: Update System and Install Docker
+First, we need to prepare our Linux machine with the necessary tools.
+
+# Update the system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y curl wget git vim nano
+
+# Install Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Verify Docker installation
+docker --version
+Note: You may need to log out and log back in for the docker group changes to take effect, or use newgrp docker to refresh group membership.
+
+Subtask 1.2: Install Docker Compose
+Docker Compose will help us manage our Drone CI containers more easily.
+
+# Install Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+
+# Make it executable
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Verify installation
+docker-compose --version
+Subtask 1.3: Create GitLab OAuth Application
+Before setting up Drone CI, we need to create an OAuth application in GitLab to allow Drone to authenticate with GitLab.
+
+Log in to your GitLab account at https://gitlab.com
+Go to User Settings (click your avatar → Settings)
+Navigate to Applications in the left sidebar
+Click New Application
+Fill in the application details:
+Name: Drone CI
+Redirect URI: http://YOUR_SERVER_IP:8080/login (replace YOUR_SERVER_IP with your actual server IP)
+Scopes: Select api, read_user, and read_repository
+Click Save application
+Important: Copy the Application ID and Secret - you'll need these for Drone configuration
+To find your server IP address, run:
+
+curl -4 ifconfig.me
+Task 2: Set Up Drone CI Server
+Subtask 2.1: Create Drone CI Configuration
+Create a directory for our Drone CI setup and configuration files.
+
+# Create drone directory
+mkdir -p ~/drone-ci
+cd ~/drone-ci
+
+# Create environment file for Drone configuration
+cat > .env << 'EOF'
+# Drone Server Configuration
+DRONE_GITLAB_SERVER=https://gitlab.com
+DRONE_GITLAB_CLIENT_ID=your_gitlab_application_id_here
+DRONE_GITLAB_CLIENT_SECRET=your_gitlab_secret_here
+DRONE_RPC_SECRET=super-secret-key-change-this
+DRONE_SERVER_HOST=your_server_ip_here:8080
+DRONE_SERVER_PROTO=http
+DRONE_USER_CREATE=username:your_gitlab_username,admin:true
+
+# Database Configuration
+DRONE_DATABASE_DRIVER=sqlite3
+DRONE_DATABASE_DATASOURCE=/data/database.sqlite
+EOF
+Important: Edit the .env file and replace the following placeholders:
+
+your_gitlab_application_id_here with your GitLab Application ID
+your_gitlab_secret_here with your GitLab Secret
+your_server_ip_here with your actual server IP address
+your_gitlab_username with your GitLab username
+Change super-secret-key-change-this to a random secret key
+# Edit the environment file
+nano .env
+Subtask 2.2: Create Docker Compose Configuration
+Create a Docker Compose file to run Drone CI server and runner.
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - drone-data:/data
+    environment:
+      - DRONE_GITLAB_SERVER=${DRONE_GITLAB_SERVER}
+      - DRONE_GITLAB_CLIENT_ID=${DRONE_GITLAB_CLIENT_ID}
+      - DRONE_GITLAB_CLIENT_SECRET=${DRONE_GITLAB_CLIENT_SECRET}
+      - DRONE_RPC_SECRET=${DRONE_RPC_SECRET}
+      - DRONE_SERVER_HOST=${DRONE_SERVER_HOST}
+      - DRONE_SERVER_PROTO=${DRONE_SERVER_PROTO}
+      - DRONE_USER_CREATE=${DRONE_USER_CREATE}
+      - DRONE_DATABASE_DRIVER=${DRONE_DATABASE_DRIVER}
+      - DRONE_DATABASE_DATASOURCE=${DRONE_DATABASE_DATASOURCE}
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    depends_on:
+      - drone-server
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=${DRONE_RPC_SECRET}
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    restart: unless-stopped
+
+volumes:
+  drone-data:
+EOF
+Subtask 2.3: Start Drone CI Services
+Launch the Drone CI server and runner using Docker Compose.
+
+# Start Drone CI services
+docker-compose up -d
+
+# Check if containers are running
+docker-compose ps
+
+# View logs to ensure everything started correctly
+docker-compose logs -f
+Press Ctrl+C to exit the log view once you see that both services are running successfully.
+
+Subtask 2.4: Access Drone CI Web Interface
+Open your web browser and navigate to http://YOUR_SERVER_IP:8080
+You should see the Drone CI login page
+Click Continue to authenticate with GitLab
+Authorize the Drone application when prompted by GitLab
+You should now see the Drone CI dashboard
+Task 3: Connect Drone CI to GitLab Repository
+Subtask 3.1: Create a Test GitLab Repository
+Let's create a simple GitLab repository to test our Drone CI integration.
+
+Go to GitLab.com and create a new project
+Choose Create blank project
+Set the project name as drone-ci-test
+Make sure the project is Public or Internal
+Initialize with a README
+Click Create project
+Subtask 3.2: Clone Repository and Add Drone Configuration
+Clone the repository to your local machine and add Drone CI configuration.
+
+# Navigate to home directory
+cd ~
+
+# Clone your GitLab repository (replace with your actual repository URL)
+git clone https://gitlab.com/YOUR_USERNAME/drone-ci-test.git
+cd drone-ci-test
+
+# Configure Git (if not already configured)
+git config user.name "Your Name"
+git config user.email "your.email@example.com"
+Subtask 3.3: Create Drone Pipeline Configuration
+Create a .drone.yml file that defines our CI/CD pipeline.
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: default
+
+steps:
+- name: test
+  image: alpine:latest
+  commands:
+  - echo "Starting CI/CD Pipeline"
+  - echo "Running tests..."
+  - ls -la
+  - echo "Current directory contents listed"
+  - echo "Tests completed successfully!"
+
+- name: build
+  image: alpine:latest
+  commands:
+  - echo "Building application..."
+  - echo "Build process started"
+  - sleep 5
+  - echo "Build completed successfully!"
+
+- name: deploy
+  image: alpine:latest
+  commands:
+  - echo "Deploying application..."
+  - echo "Deployment process started"
+  - echo "Application deployed successfully!"
+  when:
+    branch:
+    - main
+    - master
+
+trigger:
+  branch:
+  - main
+  - master
+  - develop
+  event:
+  - push
+  - pull_request
+EOF
+Subtask 3.4: Add Sample Application Files
+Let's add some sample files to make our pipeline more realistic.
+
+# Create a simple HTML file
+cat > index.html << 'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Drone CI Test Application</title>
+</head>
+<body>
+    <h1>Welcome to Drone CI Test Application</h1>
+    <p>This application is built and deployed using Drone CI with GitLab integration.</p>
+    <p>Pipeline Status: <strong>Success</strong></p>
+</body>
+</html>
+EOF
+
+# Create a simple test script
+cat > test.sh << 'EOF'
+#!/bin/bash
+echo "Running application tests..."
+echo "Test 1: Checking HTML file exists"
+if [ -f "index.html" ]; then
+    echo "✓ index.html exists"
+else
+    echo "✗ index.html missing"
+    exit 1
+fi
+
+echo "Test 2: Checking HTML content"
+if grep -q "Drone CI Test Application" index.html; then
+    echo "✓ HTML content is correct"
+else
+    echo "✗ HTML content is incorrect"
+    exit 1
+fi
+
+echo "All tests passed!"
+EOF
+
+# Make test script executable
+chmod +x test.sh
+Subtask 3.5: Commit and Push Changes
+Commit our changes and push them to GitLab to trigger the first pipeline.
+
+# Add all files to git
+git add .
+
+# Commit changes
+git commit -m "Add Drone CI configuration and sample application"
+
+# Push to GitLab
+git push origin main
+Task 4: Activate Repository in Drone CI
+Subtask 4.1: Enable Repository in Drone Dashboard
+Go back to your Drone CI dashboard at http://YOUR_SERVER_IP:8080
+You should see your drone-ci-test repository listed
+Click on the repository name
+Click the Activate button to enable CI/CD for this repository
+The repository status should change to Active
+Subtask 4.2: Configure Repository Settings
+Click on the Settings tab for your repository
+Review the following settings:
+Trusted: Leave unchecked for security
+Protected: Leave unchecked for this test
+Timeout: Set to 60 minutes
+Configuration: Leave as .drone.yml
+Click Save if you made any changes
+Subtask 4.3: Verify Webhook Configuration
+Go to your GitLab repository settings
+Navigate to Settings → Webhooks
+You should see a webhook URL pointing to your Drone CI server
+The webhook should be configured for Push events and Merge request events
+Task 5: Trigger and Monitor Pipeline Execution
+Subtask 5.1: Trigger Pipeline with New Commit
+Let's make a change to trigger a new pipeline execution.
+
+# Make sure you're in the repository directory
+cd ~/drone-ci-test
+
+# Update the HTML file
+cat >> index.html << 'EOF'
+    <div>
+        <h2>Pipeline Information</h2>
+        <p>This page was updated to trigger a new Drone CI pipeline.</p>
+        <p>Timestamp: $(date)</p>
+    </div>
+EOF
+
+# Update the README file
+echo "## Drone CI Integration" >> README.md
+echo "This repository demonstrates Drone CI integration with GitLab." >> README.md
+echo "Every push to main branch triggers an automated pipeline." >> README.md
+
+# Commit and push changes
+git add .
+git commit -m "Update application and documentation to trigger pipeline"
+git push origin main
+Subtask 5.2: Monitor Pipeline Execution
+Go to your Drone CI dashboard
+Click on your repository
+You should see a new build triggered by your recent commit
+Click on the build to see detailed execution logs
+Watch as each step executes:
+test step should run first
+build step should run after test completes
+deploy step should run last (only on main branch)
+Subtask 5.3: Analyze Pipeline Results
+Examine the pipeline execution details:
+
+# You can also check pipeline status using Drone CLI (optional)
+# First, install Drone CLI
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz | tar zx
+sudo install -t /usr/local/bin drone
+
+# Configure Drone CLI (replace with your server and token)
+export DRONE_SERVER=http://YOUR_SERVER_IP:8080
+export DRONE_TOKEN=your_drone_token_here
+
+# List recent builds
+drone build list YOUR_USERNAME/drone-ci-test
+Note: To get your Drone token, go to Drone dashboard → User Settings → Tokens → New Token.
+
+Task 6: Advanced Pipeline Configuration
+Subtask 6.1: Create Multi-Stage Pipeline
+Let's create a more advanced pipeline with multiple stages and conditions.
+
+# Update the .drone.yml file with advanced configuration
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: ci-pipeline
+
+steps:
+- name: code-analysis
+  image: alpine:latest
+  commands:
+  - echo "Running code analysis..."
+  - echo "Checking file structure..."
+  - find . -name "*.html" -o -name "*.js" -o -name "*.css" | head -10
+  - echo "Code analysis completed"
+
+- name: unit-tests
+  image: alpine:latest
+  commands:
+  - echo "Running unit tests..."
+  - ./test.sh
+  - echo "Unit tests passed"
+
+- name: integration-tests
+  image: alpine:latest
+  commands:
+  - echo "Running integration tests..."
+  - echo "Testing HTML file integrity..."
+  - wc -l index.html
+  - echo "Integration tests completed"
+  depends_on:
+  - unit-tests
+
+- name: build-application
+  image: alpine:latest
+  commands:
+  - echo "Building application..."
+  - mkdir -p dist
+  - cp index.html dist/
+  - echo "Application built successfully"
+  depends_on:
+  - code-analysis
+  - integration-tests
+
+- name: security-scan
+  image: alpine:latest
+  commands:
+  - echo "Running security scan..."
+  - echo "Scanning for vulnerabilities..."
+  - echo "No security issues found"
+  depends_on:
+  - build-application
+
+- name: deploy-staging
+  image: alpine:latest
+  commands:
+  - echo "Deploying to staging environment..."
+  - echo "Staging deployment completed"
+  depends_on:
+  - security-scan
+  when:
+    branch:
+    - develop
+    - feature/*
+
+- name: deploy-production
+  image: alpine:latest
+  commands:
+  - echo "Deploying to production environment..."
+  - echo "Production deployment completed"
+  depends_on:
+  - security-scan
+  when:
+    branch:
+    - main
+    - master
+    event:
+    - push
+
+trigger:
+  branch:
+  - main
+  - master
+  - develop
+  - feature/*
+  event:
+  - push
+  - pull_request
+
+---
+kind: pipeline
+type: docker
+name: notification-pipeline
+
+steps:
+- name: notify-success
+  image: alpine:latest
+  commands:
+  - echo "Pipeline completed successfully!"
+  - echo "Sending success notification..."
+  - echo "Notification sent"
+
+depends_on:
+- ci-pipeline
+
+trigger:
+  status:
+  - success
+
+---
+kind: pipeline
+type: docker
+name: cleanup-pipeline
+
+steps:
+- name: cleanup
+  image: alpine:latest
+  commands:
+  - echo "Cleaning up temporary files..."
+  - echo "Cleanup completed"
+
+depends_on:
+- ci-pipeline
+
+trigger:
+  status:
+  - success
+  - failure
+EOF
+Subtask 6.2: Add Environment-Specific Configuration
+Create environment-specific configurations for different deployment stages.
+
+# Create a configuration directory
+mkdir -p config
+
+# Create staging configuration
+cat > config/staging.env << 'EOF'
+APP_ENV=staging
+DEBUG=true
+API_URL=https://api-staging.example.com
+DATABASE_URL=staging-db-connection-string
+EOF
+
+# Create production configuration
+cat > config/production.env << 'EOF'
+APP_ENV=production
+DEBUG=false
+API_URL=https://api.example.com
+DATABASE_URL=production-db-connection-string
+EOF
+
+# Update test script to be more comprehensive
+cat > test.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "=== Starting Comprehensive Test Suite ==="
+
+# Test 1: File existence
+echo "Test 1: Checking required files exist"
+required_files=("index.html" ".drone.yml" "README.md")
+for file in "${required_files[@]}"; do
+    if [ -f "$file" ]; then
+        echo "✓ $file exists"
+    else
+        echo "✗ $file missing"
+        exit 1
+    fi
+done
+
+# Test 2: HTML validation
+echo "Test 2: Validating HTML structure"
+if grep -q "<!DOCTYPE html>" index.html && grep -q "</html>" index.html; then
+    echo "✓ HTML structure is valid"
+else
+    echo "✗ HTML structure is invalid"
+    exit 1
+fi
+
+# Test 3: Configuration files
+echo "Test 3: Checking configuration files"
+if [ -f "config/staging.env" ] && [ -f "config/production.env" ]; then
+    echo "✓ Configuration files exist"
+else
+    echo "✗ Configuration files missing"
+    exit 1
+fi
+
+# Test 4: Drone configuration
+echo "Test 4: Validating Drone configuration"
+if grep -q "kind: pipeline" .drone.yml; then
+    echo "✓ Drone configuration is valid"
+else
+    echo "✗ Drone configuration is invalid"
+    exit 1
+fi
+
+echo "=== All tests passed successfully! ==="
+EOF
+
+# Make sure test script is executable
+chmod +x test.sh
+Subtask 6.3: Commit Advanced Configuration
+# Add all new files and changes
+git add .
+
+# Commit the advanced pipeline configuration
+git commit -m "Add advanced multi-stage pipeline with environment configurations"
+
+# Push changes to trigger the new pipeline
+git push origin main
+Task 7: Monitor and Troubleshoot Pipeline
+Subtask 7.1: Monitor Advanced Pipeline Execution
+Go to your Drone CI dashboard
+Watch the new multi-stage pipeline execute
+Notice how steps with dependencies wait for their prerequisites
+Observe the parallel execution of independent steps
+Subtask 7.2: View Detailed Logs
+Click on each pipeline step to view detailed logs
+Notice the different pipeline stages (ci-pipeline, notification-pipeline, cleanup-pipeline)
+Verify that all tests pass and deployments complete successfully
+Subtask 7.3: Test Pipeline with Different Branches
+Create a feature branch to test branch-specific pipeline behavior.
+
+# Create and switch to a feature branch
+git checkout -b feature/new-styling
+
+# Make some changes
+echo "<style>body { background-color: #f0f0f0; }</style>" >> index.html
+
+# Commit and push the feature branch
+git add .
+git commit -m "Add basic styling to test feature branch pipeline"
+git push origin feature/new-styling
+Check the Drone dashboard to see how the pipeline behaves differently for the feature branch (should deploy to staging, not production).
+
+Troubleshooting Common Issues
+Issue 1: Drone Server Not Starting
+If Drone server fails to start, check the following:
+
+# Check Docker logs
+docker-compose logs drone-server
+
+# Verify environment variables
+cat .env
+
+# Check if ports are available
+sudo netstat -tlnp | grep :8080
+Issue 2: GitLab Integration Not Working
+If GitLab integration fails:
+
+Verify OAuth application settings in GitLab
+Check that redirect URI matches your server IP
+Ensure GitLab credentials in .env file are correct
+# Test GitLab connectivity
+curl -I https://gitlab.com
+
+# Check Drone server logs for authentication errors
+docker-compose logs drone-server | grep -i gitlab
+Issue 3: Pipeline Not Triggering
+If pipelines don't trigger automatically:
+
+Check webhook configuration in GitLab repository settings
+Verify repository is activated in Drone dashboard
+Check that .drone.yml file is in repository root
+# Manually trigger a build using Drone CLI
+drone build create YOUR_USERNAME/drone-ci-test --branch=main
+Issue 4: Build Steps Failing
+If individual build steps fail:
+
+# Check step logs in Drone dashboard
+# Verify file permissions
+ls -la
+
+# Test commands locally
+./test.sh
+Lab Verification
+Verification Checklist
+Ensure you have completed all the following:
+
+ Drone CI server is running and accessible via web browser
+ GitLab OAuth integration is configured and working
+ Repository is successfully connected and activated in Drone
+ Basic pipeline executes successfully on commits
+ Advanced multi-stage pipeline runs with proper dependencies
+ Different branches trigger appropriate deployment stages
+ Pipeline logs are accessible and show detailed execution information
+ Webhook integration between GitLab and Drone is functioning
+Final Verification Commands
+Run these commands to verify your setup:
+
+# Check Drone services status
+docker-compose ps
+
+# Verify repository connection
+curl -H "Authorization: Bearer YOUR_DRONE_TOKEN" \
+     http://YOUR_SERVER_IP:8080/api/user/repos
+
+# Check recent builds
+curl -H "Authorization: Bearer YOUR_DRONE_TOKEN" \
+     http://YOUR_SERVER_IP:8080/api/repos/YOUR_USERNAME/drone-ci-test/builds
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Installed and configured Drone CI on a Linux machine using Docker containers
+Integrated Drone CI with GitLab using OAuth authentication and webhook configuration
+Created automated CI/CD pipelines that trigger on GitLab commits and pull requests
+Implemented multi-stage pipelines with dependencies, parallel execution, and conditional deployments
+Configured environment-specific deployments for staging and production environments
+Monitored and troubleshot pipeline executions using the Drone dashboard and CLI tools
+This integration between Drone CI and GitLab provides a powerful, open-source solution for continuous integration and deployment. The automated pipeline execution ensures code quality through testing, builds applications consistently, and deploys them reliably across different environments.
+
+Key Benefits Achieved:
+
+Automated Quality Assurance: Every commit triggers comprehensive testing
+Consistent Builds: Standardized build process across all environments
+Rapid Feedback: Developers receive immediate feedback on code changes
+Reliable Deployments: Automated deployment reduces human error
+Scalable Architecture: Docker-based setup can easily scale with growing needs
+This setup forms the foundation for more advanced DevOps practices and can be extended with additional tools like monitoring, security scanning, and notification systems. The skills learned in this lab are directly applicable to enterprise-level CI/CD implementations and modern software development workflows.
