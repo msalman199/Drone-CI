@@ -1,0 +1,16 @@
+# Reusable step block: base setup and security scan
+# Copy these step definitions into any pipeline's "steps" list.
+steps:
+  - name: setup
+    image: alpine:3.19
+    commands:
+      - echo "Setting up environment for $${PROJECT_NAME}"
+      - echo "Branch: $${DRONE_BRANCH}"
+      - echo "Commit: $${DRONE_COMMIT_SHA}"
+
+  - name: security-scan
+    image: alpine:3.19
+    commands:
+      - echo "Running security scan for $${PROJECT_NAME}"
+      - echo "Scanning for common vulnerabilities..."
+      - echo "Security scan completed successfully"

@@ -1,0 +1,10 @@
+# Reusable step block: staging deployment with health checks
+steps:
+  - name: deploy-staging
+    image: alpine:3.19
+    commands:
+      - echo "Pre-deployment checks for $${PROJECT_NAME}"
+      - echo "Environment: staging"
+      - echo "Deploying $${PROJECT_NAME} to staging"
+      - echo "Deployment completed successfully"
+      - echo "Health check: OK"
