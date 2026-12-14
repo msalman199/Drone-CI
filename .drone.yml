@@ -1,20 +1,13 @@
 kind: pipeline
 type: docker
-name: parallel-pipeline
+name: conditional-parallel-pipeline
 
 steps:
-- name: install-dependencies
+- name: basic-validation
   image: python:3.9
   commands:
   - pip install -r requirements.txt
-
-- name: code-quality-check
-  image: python:3.9
-  commands:
-  - pip install -r requirements.txt
-  - flake8 app.py test_app.py --max-line-length=88
-  depends_on:
-  - install-dependencies
+  - python -c "import app; print('App imports successfully')"
 
 - name: run-unit-tests
   image: python:3.9
@@ -22,7 +15,19 @@ steps:
   - pip install -r requirements.txt
   - python -m pytest test_app.py -v
   depends_on:
-  - install-dependencies
+  - basic-validation
+
+- name: code-quality-check
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - flake8 app.py test_app.py --max-line-length=88
+  depends_on:
+  - basic-validation
+  when:
+    event:
+    - pull_request
+    - push
 
 - name: security-scan
   image: python:3.9
@@ -30,26 +35,33 @@ steps:
   - pip install safety
   - safety check -r requirements.txt --full-report || true
   depends_on:
-  - install-dependencies
-
-- name: build-docker-image
-  image: docker:24.0
-  volumes:
-  - name: dockersock
-    path: /var/run/docker.sock
-  commands:
-  - docker build -t sample-app:latest .
-  depends_on:
-  - code-quality-check
-  - run-unit-tests
-  - security-scan
-
-volumes:
-- name: dockersock
-  host:
-    path: /var/run/docker.sock
+  - basic-validation
+  when:
+    event:
+    - push
 
 trigger:
   branch:
   - main
   - master
+  event:
+  - push
+  - pull_request
+
+---
+kind: pipeline
+type: docker
+name: matrix-parallel-pipeline
+
+steps:
+- name: test-matrix
+  image: python:${DRONE_STAGE_MACHINE}
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+
+trigger:
+  branch:
+  - main
+  event:
+  - push
