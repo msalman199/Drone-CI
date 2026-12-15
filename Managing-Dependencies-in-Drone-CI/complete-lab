@@ -1,0 +1,476 @@
+Lab 15: Managing Dependencies in Drone CI
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand and implement dependency management in Drone CI pipelines
+Configure multi-stage pipelines with proper dependency chains using depends_on
+Simulate and validate parallel and sequential pipeline execution based on dependencies
+Build a Python-based dependency graph analyzer to detect ordering issues and circular dependencies
+Troubleshoot common dependency-related issues in CI/CD workflows
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Docker concepts and containerization
+Knowledge of Git version control system
+Understanding of CI/CD pipeline concepts
+Basic YAML and Python syntax knowledge
+This lab uses a bare Linux machine (cloud lab environment or self-owned VM). Required tools are installed in Task 1. You will need:
+
+sudo apt update && sudo apt install -y python3 python3-pip git
+pip3 install pyyaml
+Task 1: Set Up the Environment and a Sample Pipeline
+Subtask 1.1: Install Docker and Drone CLI
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y curl wget git vim python3 python3-pip
+
+# Install Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Verify Docker installation
+docker --version
+
+# Install Drone CLI
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz | tar zx
+sudo install -t /usr/local/bin drone
+
+# Verify Drone CLI installation
+drone --version
+Log out and back in (or run newgrp docker) so the docker group membership takes effect.
+
+Deliverable: docker --version and drone --version both print version strings without errors.
+
+Subtask 1.2: Create the Project and a Multi-Service Sample Application
+mkdir -p ~/drone-dependencies-lab
+cd ~/drone-dependencies-lab
+git init
+
+mkdir -p frontend backend
+
+cat > backend/requirements.txt << 'EOF'
+Flask==2.3.0
+EOF
+
+cat > backend/app.py << 'EOF'
+from flask import Flask
+
+app = Flask(__name__)
+
+@app.route('/')
+def hello():
+    return 'Backend Application Running!'
+
+@app.route('/health')
+def health():
+    return {'status': 'healthy', 'service': 'backend'}
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+EOF
+
+cat > backend/Dockerfile << 'EOF'
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 5000
+CMD ["python", "app.py"]
+EOF
+
+cat > frontend/package.json << 'EOF'
+{
+  "name": "frontend-app",
+  "version": "1.0.0",
+  "description": "Frontend application",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo 'Frontend tests passed'"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
+EOF
+
+cat > frontend/server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = 3000;
+
+app.get('/', (req, res) => {
+  res.send('Frontend Application Running!');
+});
+
+app.listen(port, () => {
+  console.log(`Frontend app listening at http://localhost:${port}`);
+});
+EOF
+
+cat > frontend/Dockerfile << 'EOF'
+FROM node:16-alpine
+WORKDIR /app
+COPY package.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+git add .
+git commit -m "Initial commit: frontend and backend services"
+Deliverable: git log --oneline shows one commit, and ls frontend backend shows the files created above.
+
+Task 2: Define a Drone Pipeline With Explicit Dependencies
+Subtask 2.1: Create .drone.yml With Sequential and Parallel Steps
+This pipeline models a realistic dependency chain: a setup step must run first, backend and frontend build/test steps run independently of each other but each depends on setup, an integration step depends on both, and image builds depend on integration passing.
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: dependency-pipeline
+
+steps:
+  - name: setup
+    image: alpine:latest
+    commands:
+      - echo "Preparing workspace..."
+      - echo "Setup completed"
+
+  - name: backend-build
+    image: python:3.9-slim
+    commands:
+      - cd backend
+      - pip install --no-cache-dir -r requirements.txt
+      - python -c "import flask; print('Backend dependencies installed')"
+    depends_on:
+      - setup
+
+  - name: backend-test
+    image: python:3.9-slim
+    commands:
+      - cd backend
+      - pip install --no-cache-dir -r requirements.txt
+      - python -c "import app; print('Backend import test passed')"
+    depends_on:
+      - backend-build
+
+  - name: frontend-build
+    image: node:16-alpine
+    commands:
+      - cd frontend
+      - npm install
+      - echo "Frontend build completed"
+    depends_on:
+      - setup
+
+  - name: frontend-test
+    image: node:16-alpine
+    commands:
+      - cd frontend
+      - npm install
+      - npm test
+    depends_on:
+      - frontend-build
+
+  - name: integration-test
+    image: alpine:latest
+    commands:
+      - echo "Running integration checks..."
+      - echo "Integration tests passed"
+    depends_on:
+      - backend-test
+      - frontend-test
+
+  - name: build-backend-image
+    image: docker:24-dind
+    commands:
+      - echo "Would build backend Docker image here"
+    depends_on:
+      - integration-test
+
+  - name: build-frontend-image
+    image: docker:24-dind
+    commands:
+      - echo "Would build frontend Docker image here"
+    depends_on:
+      - integration-test
+
+  - name: deploy
+    image: alpine:latest
+    commands:
+      - echo "Deploying backend and frontend images"
+      - echo "Deployment completed successfully"
+    depends_on:
+      - build-backend-image
+      - build-frontend-image
+
+trigger:
+  branch:
+    - main
+  event:
+    - push
+    - pull_request
+EOF
+
+drone lint .drone.yml
+Deliverable: drone lint .drone.yml reports the pipeline is valid (no syntax or schema errors printed).
+
+Subtask 2.2: Validate the YAML Structure With Python
+Before trusting a pipeline's dependency graph, it is good practice to validate it. Create a small validation script.
+
+cat > validate-pipeline.py << 'EOF'
+#!/usr/bin/env python3
+"""Validate that every 'depends_on' entry in a Drone pipeline refers to a real step."""
+
+import sys
+import yaml
+
+
+def load_pipeline(path):
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+
+def validate(pipeline):
+    steps = pipeline.get("steps", [])
+    step_names = {step["name"] for step in steps}
+    errors = []
+
+    for step in steps:
+        for dep in step.get("depends_on", []):
+            if dep not in step_names:
+                errors.append(
+                    f"Step '{step['name']}' depends on unknown step '{dep}'"
+                )
+
+    return errors
+
+
+if __name__ == "__main__":
+    path = sys.argv[1] if len(sys.argv) > 1 else ".drone.yml"
+    pipeline = load_pipeline(path)
+    errors = validate(pipeline)
+
+    if errors:
+        print("Validation FAILED:")
+        for err in errors:
+            print(f"  - {err}")
+        sys.exit(1)
+    else:
+        print(f"Validation PASSED: all depends_on references in {path} are valid")
+EOF
+
+python3 validate-pipeline.py .drone.yml
+Deliverable: The script prints Validation PASSED: all depends_on references in .drone.yml are valid.
+
+Task 3: Simulate Execution Order and Detect Dependency Problems
+Subtask 3.1: Build a Dependency Graph Analyzer
+This script parses a Drone pipeline, prints a human-readable dependency summary, detects circular dependencies, and computes a valid topological execution order (grouped into parallel stages, similar to how Drone's docker runner schedules independent steps concurrently).
+
+cat > visualize-dependencies.py << 'EOF'
+#!/usr/bin/env python3
+"""Analyze dependencies in a Drone CI pipeline file.
+
+Usage:
+    python3 visualize-dependencies.py .drone.yml
+"""
+
+import sys
+import yaml
+from collections import defaultdict, deque
+
+
+def parse_drone_pipeline(file_path):
+    """Parse a Drone pipeline file and extract step names and dependencies."""
+    with open(file_path, "r") as f:
+        pipeline = yaml.safe_load(f)
+
+    steps = {}
+    dependencies = {}
+
+    for step in pipeline.get("steps", []):
+        name = step["name"]
+        steps[name] = step
+        dependencies[name] = list(step.get("depends_on", []))
+
+    return steps, dependencies
+
+
+def print_dependency_summary(dependencies):
+    """Print each step and what it depends on."""
+    print("=== Dependency Summary ===")
+    for step in sorted(dependencies):
+        deps = dependencies[step]
+        if deps:
+            print(f"{step} depends on: {', '.join(deps)}")
+        else:
+            print(f"{step} has no dependencies (root step)")
+
+
+def has_cycle(dependencies):
+    """Detect circular dependencies using DFS."""
+    visited = set()
+    rec_stack = set()
+
+    def dfs(node):
+        visited.add(node)
+        rec_stack.add(node)
+
+        for neighbor in dependencies.get(node, []):
+            if neighbor not in visited:
+                if dfs(neighbor):
+                    return True
+            elif neighbor in rec_stack:
+                return True
+
+        rec_stack.remove(node)
+        return False
+
+    for node in dependencies:
+        if node not in visited:
+            if dfs(node):
+                return True
+    return False
+
+
+def calculate_execution_order(dependencies):
+    """Compute execution order as parallel stages using Kahn's algorithm.
+
+    Each stage is a list of steps that can run in parallel because all of
+    their dependencies were satisfied in a previous stage.
+    """
+    all_steps = set(dependencies.keys())
+    for deps in dependencies.values():
+        all_steps.update(deps)
+
+    # in_degree[step] = number of unresolved dependencies for that step
+    in_degree = {step: 0 for step in all_steps}
+    # reverse_deps[dep] = list of steps that depend on 'dep'
+    reverse_deps = defaultdict(list)
+
+    for step, deps in dependencies.items():
+        in_degree[step] = len(deps)
+        for dep in deps:
+            reverse_deps[dep].append(step)
+
+    # Start with all steps that have no dependencies
+    queue = deque(sorted(step for step, deg in in_degree.items() if deg == 0))
+    stages = []
+    processed = set()
+
+    while queue:
+        current_stage = sorted(queue)
+        stages.append(current_stage)
+        next_queue = deque()
+
+        for step in current_stage:
+            processed.add(step)
+            for dependent in reverse_deps.get(step, []):
+                in_degree[dependent] -= 1
+                if in_degree[dependent] == 0:
+                    next_queue.append(dependent)
+
+        queue = deque(sorted(set(next_queue)))
+
+    if len(processed) != len(all_steps):
+        unresolved = all_steps - processed
+        raise ValueError(
+            f"Could not resolve execution order, likely a cycle involving: {sorted(unresolved)}"
+        )
+
+    return stages
+
+
+def print_execution_order(stages):
+    """Print the computed execution order stage by stage."""
+    print("\n=== Execution Order (parallel stages) ===")
+    for i, stage in enumerate(stages, start=1):
+        print(f"Stage {i}: {', '.join(stage)}")
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else ".drone.yml"
+
+    steps, dependencies = parse_drone_pipeline(path)
+
+    print(f"Loaded {len(steps)} steps from {path}\n")
+    print_dependency_summary(dependencies)
+
+    print("\n=== Circular Dependency Check ===")
+    if has_cycle(dependencies):
+        print("Circular dependency detected. Cannot compute execution order.")
+        sys.exit(1)
+    else:
+        print("No circular dependencies found.")
+
+    stages = calculate_execution_order(dependencies)
+    print_execution_order(stages)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+python3 visualize-dependencies.py .drone.yml
+Deliverable: The script prints a dependency summary, confirms no circular dependencies, and prints an execution order similar to:
+
+Stage 1: setup
+Stage 2: backend-build, frontend-build
+Stage 3: backend-test, frontend-test
+Stage 4: integration-test
+Stage 5: build-backend-image, build-frontend-image
+Stage 6: deploy
+This confirms that backend-build/frontend-build (and later backend-test/frontend-test, and the two image builds) are correctly identified as parallelizable, while setup, integration-test, and deploy are correctly serialized.
+
+Subtask 3.2: Introduce and Detect a Circular Dependency
+To confirm the analyzer actually catches problems (not just prints success), create a broken pipeline with a cycle and verify detection.
+
+cat > broken-pipeline.yml << 'EOF'
+kind: pipeline
+type: docker
+name: broken-pipeline
+
+steps:
+  - name: step-a
+    image: alpine:latest
+    commands:
+      - echo "step a"
+    depends_on:
+      - step-c
+
+  - name: step-b
+    image: alpine:latest
+    commands:
+      - echo "step b"
+    depends_on:
+      - step-a
+
+  - name: step-c
+    image: alpine:latest
+    commands:
+      - echo "step c"
+    depends_on:
+      - step-b
+EOF
+
+python3 visualize-dependencies.py broken-pipeline.yml
+Deliverable: The script prints Circular dependency detected. Cannot compute execution order. and exits with a non-zero status (verify with echo $?, which should print 1).
+
+Expected Outcomes
+A working .drone.yml pipeline with a validated, multi-stage dependency chain covering sequential and parallel steps
+A reusable Python dependency analyzer (visualize-dependencies.py) that summarizes dependencies, detects cycles, and computes a correct parallel execution order using topological sorting
+Confirmed ability to distinguish a healthy dependency graph from a broken (circular) one using concrete, reproducible output
+Troubleshooting
+drone lint reports a schema error: Check indentation under steps: and depends_on: â YAML is whitespace-sensitive, and a depends_on entry must be a list (- step-name), not a plain string.
+visualize-dependencies.py raises ModuleNotFoundError: No module named 'yaml': Confirm pyyaml was installed for the same Python interpreter you are invoking (pip3 show pyyaml, and check python3 --version matches the pip you used).
+Conclusion
+In this lab, students built and validated a Drone CI pipeline that models realistic dependency relationships between setup, build, test, and deployment steps, using depends_on to control both sequential ordering and safe parallelism. Students then implemented a complete Python dependency analyzer that parses a Drone pipeline, prints a dependency summary, detects circular dependencies via depth-first search, and computes a correct parallel execution schedule using Kahn's topological sort algorithm. By testing the analyzer against both a valid pipeline and a deliberately broken one, students confirmed the tool correctly distinguishes safe dependency graphs from cyclic, unrunnable ones. These skills directly translate to diagnosing stuck or misordered pipelines in real Drone CI deployments.
