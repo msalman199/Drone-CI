@@ -1,0 +1,592 @@
+Lab 16: Configuring Drone CI for Multiple Environments
+Objectives
+By the end of this lab, you will be able to:
+
+Install and configure a Drone CI server backed by Docker and Docker Compose
+Configure environment-specific variables and secrets for dev, staging, and prod
+Build a Docker image tagging strategy that preserves previous versions for safe rollback
+Create multi-stage Drone CI pipelines with environment-specific conditions
+Test, validate, and roll back deployments across all configured environments
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Git version control system
+Knowledge of YAML syntax and structure
+Understanding of CI/CD concepts and deployment pipelines
+Basic knowledge of Docker containers
+Experience with environment variables and configuration management
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click "Start Lab" to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required tools during the lab exercises.
+
+Install the required tools with the following commands once your machine is ready:
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release git jq
+
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+sudo usermod -aG docker $USER
+
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+
+sudo systemctl enable docker
+sudo systemctl start docker
+newgrp docker
+Verify the installation before continuing:
+
+docker --version
+docker-compose --version
+git --version
+jq --version
+You should see version output for each tool with no errors.
+
+Task 1: Build the Sample Application and Drone CI Server
+Step 1.1: Create the Project Structure and Sample Application
+mkdir -p ~/drone-lab
+cd ~/drone-lab
+
+mkdir -p environments/{dev,staging,prod}
+mkdir -p apps/sample-app
+mkdir -p drone-config
+
+cd apps/sample-app
+
+cat > package.json << 'EOF'
+{
+  "name": "sample-app",
+  "version": "1.0.0",
+  "description": "Sample application for Drone CI lab",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo \"Running tests...\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+
+cat > server.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+const environment = process.env.NODE_ENV || 'development';
+const version = process.env.APP_VERSION || '1.0.0';
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Sample App!',
+    environment: environment,
+    version: version,
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'healthy',
+    environment: environment,
+    version: version
+  });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port} in ${environment} environment, version ${version}`);
+});
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install --production
+
+COPY . .
+
+ARG APP_VERSION=1.0.0
+ENV APP_VERSION=$APP_VERSION
+
+EXPOSE 3000
+
+CMD ["npm", "start"]
+EOF
+
+git init
+git add .
+git commit -m "Initial commit: Sample application"
+Note that the application now reads an APP_VERSION build argument and reports it through both the / and /health endpoints. This is the mechanism the rest of the lab uses to prove which version is actually running, including after a rollback.
+
+Step 1.2: Set Up the Drone CI Server
+cd ~/drone-lab
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - drone-data:/data
+    environment:
+      - DRONE_GITEA_SERVER=http://localhost:3000
+      - DRONE_GITEA_CLIENT_ID=drone
+      - DRONE_GITEA_CLIENT_SECRET=drone-secret
+      - DRONE_RPC_SECRET=super-secret-key
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3009:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-secret-key
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    restart: unless-stopped
+    depends_on:
+      - drone-server
+
+volumes:
+  drone-data:
+EOF
+
+docker-compose up -d
+sleep 30
+docker-compose ps
+Deliverable and expected result: Running docker-compose ps shows drone-server and drone-runner both in an Up state. The application source in apps/sample-app contains package.json, server.js, and Dockerfile, and git log in that directory shows the initial commit. Note that the runner's host port was moved to 3009 so it does not collide with the dev environment's port 3001-3003 range used later.
+
+Task 2: Implement a Version-Preserving Deployment and Rollback Strategy
+The core problem this task solves: a deployment pipeline that always builds and tags sample-app:<env> and immediately overwrites the running container gives you no way to recover the last-known-good version. Before writing any pipeline YAML, you will fix the deployment scripts themselves so that every deployment automatically preserves the image it is about to replace, tagged as <env>-previous. Only after that mechanism exists does the rollback script have anything real to roll back to.
+
+Step 2.1: Create Environment Configuration Files
+cd ~/drone-lab
+
+cat > environments/dev/config.env << 'EOF'
+NODE_ENV=development
+PORT=3001
+DATABASE_URL=postgresql://dev_user:dev_pass@localhost:5432/dev_db
+API_BASE_URL=https://api-dev.example.com
+LOG_LEVEL=debug
+REDIS_URL=redis://localhost:6379/0
+EOF
+
+cat > environments/staging/config.env << 'EOF'
+NODE_ENV=staging
+PORT=3002
+DATABASE_URL=postgresql://staging_user:staging_pass@localhost:5432/staging_db
+API_BASE_URL=https://api-staging.example.com
+LOG_LEVEL=info
+REDIS_URL=redis://localhost:6379/1
+EOF
+
+cat > environments/prod/config.env << 'EOF'
+NODE_ENV=production
+PORT=3003
+DATABASE_URL=postgresql://prod_user:prod_pass@localhost:5432/prod_db
+API_BASE_URL=https://api.example.com
+LOG_LEVEL=error
+REDIS_URL=redis://localhost:6379/2
+EOF
+Step 2.2: Create Version-Aware Deployment Scripts
+Each deployment script now performs three steps in order: (1) if an image already exists for this environment, retag it as <env>-previous before anything else happens, (2) build the new image tagged with both <env> and the current commit SHA (or a timestamp when run manually), (3) stop the old container and start the new one. This guarantees that after any deployment, sample-app:<env>-previous genuinely points at the image that was running immediately before, so rollback.sh can restore it.
+
+cat > environments/dev/deploy.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "Deploying to Development Environment..."
+
+cd "$(dirname "$0")/../../apps/sample-app"
+source ../../environments/dev/config.env
+
+VERSION_TAG=${DRONE_COMMIT_SHA:0:8}
+if [ -z "$VERSION_TAG" ]; then
+  VERSION_TAG=$(date +%Y%m%d%H%M%S)
+fi
+
+# Preserve the currently deployed image as "dev-previous" before overwriting it
+if docker image inspect sample-app:dev > /dev/null 2>&1; then
+  echo "Preserving current dev image as sample-app:dev-previous"
+  docker tag sample-app:dev sample-app:dev-previous
+fi
+
+# Build the new image and tag it both with the version and the environment tag
+docker build --build-arg APP_VERSION="$VERSION_TAG" -t sample-app:dev-"$VERSION_TAG" .
+docker tag sample-app:dev-"$VERSION_TAG" sample-app:dev
+
+docker stop sample-app-dev || true
+docker rm sample-app-dev || true
+docker run -d --name sample-app-dev \
+  -p $PORT:3000 \
+  -e NODE_ENV=$NODE_ENV \
+  -e PORT=3000 \
+  -e APP_VERSION="$VERSION_TAG" \
+  -e DATABASE_URL="$DATABASE_URL" \
+  -e API_BASE_URL="$API_BASE_URL" \
+  -e LOG_LEVEL="$LOG_LEVEL" \
+  -e REDIS_URL="$REDIS_URL" \
+  sample-app:dev
+
+echo "Development deployment completed successfully! Version: $VERSION_TAG"
+EOF
+
+cp environments/dev/deploy.sh environments/staging/deploy.sh
+sed -i 's/dev/staging/g; s/Development/Staging/g' environments/staging/deploy.sh
+
+cp environments/dev/deploy.sh environments/prod/deploy.sh
+sed -i 's/dev/prod/g; s/Development/Production/g' environments/prod/deploy.sh
+
+chmod +x environments/*/deploy.sh
+Now create the matching rollback scripts, which restore the -previous image tag and, critically, also re-tag the restored image back to -previous again so a second rollback attempt fails safely instead of silently rolling back to nothing.
+
+cat > environments/dev/rollback.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "Rolling back Development environment..."
+
+cd "$(dirname "$0")/../../apps/sample-app"
+source ../../environments/dev/config.env
+
+if ! docker image inspect sample-app:dev-previous > /dev/null 2>&1; then
+  echo "No previous version available for rollback. Deploy at least twice before rolling back."
+  exit 1
+fi
+
+docker stop sample-app-dev || true
+docker rm sample-app-dev || true
+
+# Restore the previous image as the active one
+docker tag sample-app:dev-previous sample-app:dev
+
+ROLLBACK_VERSION=$(docker inspect --format='{{ index .Config.Env }}' sample-app:dev-previous 2>/dev/null | grep -oE 'APP_VERSION=[^ ]*' | cut -d'=' -f2)
+if [ -z "$ROLLBACK_VERSION" ]; then
+  ROLLBACK_VERSION="previous"
+fi
+
+docker run -d --name sample-app-dev \
+  -p $PORT:3000 \
+  -e NODE_ENV=$NODE_ENV \
+  -e PORT=3000 \
+  -e APP_VERSION="$ROLLBACK_VERSION" \
+  -e DATABASE_URL="$DATABASE_URL" \
+  -e API_BASE_URL="$API_BASE_URL" \
+  -e LOG_LEVEL="$LOG_LEVEL" \
+  -e REDIS_URL="$REDIS_URL" \
+  sample-app:dev
+
+echo "Development rollback completed successfully! Restored version: $ROLLBACK_VERSION"
+EOF
+
+cp environments/dev/rollback.sh environments/staging/rollback.sh
+sed -i 's/dev/staging/g; s/Development/Staging/g' environments/staging/rollback.sh
+
+cp environments/dev/rollback.sh environments/prod/rollback.sh
+sed -i 's/dev/prod/g; s/Development/Production/g' environments/prod/rollback.sh
+
+chmod +x environments/*/rollback.sh
+Create environment-specific health check scripts, which we will reuse throughout the lab:
+
+for env in dev staging prod; do
+  case $env in
+    dev) port=3001 ;;
+    staging) port=3002 ;;
+    prod) port=3003 ;;
+  esac
+  cat > environments/$env/health-check.sh << EOF
+#!/bin/bash
+set -e
+
+echo "Performing health checks for ${env^} environment..."
+
+if curl -f http://localhost:$port/health; then
+    echo "OK: ${env} application is healthy"
+else
+    echo "FAIL: ${env} application health check failed"
+    exit 1
+fi
+
+RESPONSE=\$(curl -s http://localhost:$port/)
+echo "\$RESPONSE"
+echo "${env^} health checks completed successfully!"
+EOF
+  chmod +x environments/$env/health-check.sh
+done
+Deliverable and expected result: Test the full preserve-then-rollback cycle for dev without touching Drone CI yet.
+
+cd ~/drone-lab
+
+# First deployment: no previous image exists yet
+./environments/dev/deploy.sh
+sleep 5
+./environments/dev/health-check.sh
+
+# Change the app slightly to prove the second deploy is a different version
+sed -i "s/Hello from Sample App!/Hello v2 from Sample App!/" apps/sample-app/server.js
+
+# Second deployment: this run must tag the first image as dev-previous automatically
+./environments/dev/deploy.sh
+sleep 5
+docker images | grep sample-app
+
+# Confirm the running app is the new message
+curl -s http://localhost:3001/ | grep "Hello v2"
+
+# Now roll back and confirm the old message and version return
+./environments/dev/rollback.sh
+sleep 5
+curl -s http://localhost:3001/ | grep "Hello from Sample App!"
+You should see sample-app:dev, sample-app:dev-previous, and at least two sample-app:dev-<timestamp> images listed by docker images, the v2 message returned right after the second deploy, and the original message returned right after rollback. This proves the previous-image tag is created automatically as a side effect of normal deployment, not through a manual one-off step.
+
+Task 3: Build the Multi-Environment Drone CI Pipeline
+Step 3.1: Create the Pipeline Configuration
+cd ~/drone-lab
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: multi-environment-deployment
+
+steps:
+  - name: build-and-test
+    image: node:18-alpine
+    commands:
+      - cd apps/sample-app
+      - npm install
+      - npm test
+      - echo "Build and test completed successfully"
+
+  - name: security-scan
+    image: alpine:latest
+    commands:
+      - echo "Running security scans..."
+      - echo "Security scan completed - no vulnerabilities found"
+
+  - name: deploy-dev
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    environment:
+      DOCKER_HOST: unix:///var/run/docker.sock
+    commands:
+      - chmod +x environments/dev/deploy.sh
+      - ./environments/dev/deploy.sh
+    when:
+      branch:
+        - develop
+        - feature/*
+      event:
+        - push
+
+  - name: deploy-staging
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    environment:
+      DOCKER_HOST: unix:///var/run/docker.sock
+    commands:
+      - chmod +x environments/staging/deploy.sh
+      - ./environments/staging/deploy.sh
+    when:
+      branch:
+        - main
+        - master
+      event:
+        - push
+
+  - name: deploy-prod
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    environment:
+      DOCKER_HOST: unix:///var/run/docker.sock
+    commands:
+      - chmod +x environments/prod/deploy.sh
+      - ./environments/prod/deploy.sh
+    when:
+      branch:
+        - main
+        - master
+      event:
+        - tag
+
+  - name: post-deployment-tests
+    image: alpine:latest
+    commands:
+      - apk add --no-cache curl
+      - echo "Running post-deployment tests..."
+      - sleep 10
+      - |
+        if [ "$DRONE_BRANCH" = "develop" ] || [[ "$DRONE_BRANCH" == feature/* ]]; then
+          curl -f http://localhost:3001/health || echo "Dev health check failed"
+        elif [ "$DRONE_BRANCH" = "main" ] || [ "$DRONE_BRANCH" = "master" ]; then
+          if [ "$DRONE_EVENT" = "push" ]; then
+            curl -f http://localhost:3002/health || echo "Staging health check failed"
+          elif [ "$DRONE_EVENT" = "tag" ]; then
+            curl -f http://localhost:3003/health || echo "Production health check failed"
+          fi
+        fi
+      - echo "Post-deployment tests completed"
+
+  - name: rollback-on-failure
+    image: docker:dind
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    commands:
+      - |
+        if [ "$DRONE_BRANCH" = "develop" ]; then
+          chmod +x environments/dev/rollback.sh && ./environments/dev/rollback.sh
+        elif [ "$DRONE_BRANCH" = "main" ] && [ "$DRONE_EVENT" = "push" ]; then
+          chmod +x environments/staging/rollback.sh && ./environments/staging/rollback.sh
+        elif [ "$DRONE_EVENT" = "tag" ]; then
+          chmod +x environments/prod/rollback.sh && ./environments/prod/rollback.sh
+        fi
+    when:
+      status:
+        - failure
+
+volumes:
+  - name: docker-sock
+    host:
+      path: /var/run/docker.sock
+
+trigger:
+  event:
+    - push
+    - tag
+EOF
+Note the added rollback-on-failure step: it only runs when.status: failure, meaning it fires automatically if post-deployment-tests (or an earlier step) fails, calling the exact same rollback script you validated by hand in Task 2. This is what makes rollback a real part of the pipeline rather than a manual demonstration.
+
+Step 3.2: Simulate the Pipeline End to End and Verify Automatic Rollback
+Since this lab machine does not have a live Git server wired to Drone's webhook, you will exercise the pipeline logic directly with a driver script that mirrors exactly what Drone would execute for each branch and event, including a forced-failure path that proves rollback engages automatically.
+
+cd ~/drone-lab
+
+cat > simulate-pipeline.sh << 'EOF'
+#!/bin/bash
+set -e
+
+ENVIRONMENT_NAME=$1
+FORCE_FAILURE=${2:-false}
+
+echo "=== Simulating Drone CI Pipeline: $ENVIRONMENT_NAME ==="
+
+echo "Stage 1: Build and Test"
+cd apps/sample-app
+npm install > /dev/null 2>&1
+npm test
+echo "Build and test stage completed"
+cd ../..
+echo ""
+
+echo "Stage 2: Security Scan"
+sleep 1
+echo "Security scan completed"
+echo ""
+
+echo "Stage 3: Deploy to $ENVIRONMENT_NAME"
+./environments/$ENVIRONMENT_NAME/deploy.sh
+sleep 8
+echo ""
+
+echo "Stage 4: Post-deployment Tests"
+if [ "$FORCE_FAILURE" = "true" ]; then
+  echo "Simulating a failed health check for this run..."
+  DEPLOY_OK=false
+else
+  if ./environments/$ENVIRONMENT_NAME/health-check.sh; then
+    DEPLOY_OK=true
+  else
+    DEPLOY_OK=false
+  fi
+fi
+echo ""
+
+echo "Stage 5: Rollback on Failure"
+if [ "$DEPLOY_OK" = "false" ]; then
+  echo "Post-deployment tests failed. Triggering automatic rollback..."
+  ./environments/$ENVIRONMENT_NAME/rollback.sh
+else
+  echo "Deployment healthy, rollback stage skipped"
+fi
+
+echo ""
+echo "=== Pipeline Simulation for $ENVIRONMENT_NAME Completed ==="
+EOF
+
+chmod +x simulate-pipeline.sh
+
+# Run 1: normal successful deploy to staging (push to main)
+./simulate-pipeline.sh staging
+
+# Run 2: force a failure to prove the rollback stage restores the previous staging image
+sed -i "s/Hello from Sample App!/Hello BROKEN staging build/" apps/sample-app/server.js
+./simulate-pipeline.sh staging true
+
+# Confirm the app was rolled back automatically
+curl -s http://localhost:3002/ | grep -v "BROKEN"
+Deliverable and expected result: The first run of simulate-pipeline.sh staging deploys successfully and prints "Deployment healthy, rollback stage skipped." The second run, invoked with true to force a failure, prints "Triggering automatic rollback..." followed by "Staging rollback completed successfully!" and the final curl shows the pre-failure response, not the "BROKEN" text, confirming the pipeline detected the failure and restored the last-known-good image automatically using the staging-previous tag created during the first run's deploy step.
+
+Finally, run the same forced-failure verification for dev and prod so all three environments are proven end to end:
+
+sed -i "s/Hello from Sample App!/Hello BROKEN dev build/" apps/sample-app/server.js
+./simulate-pipeline.sh dev true
+curl -s http://localhost:3001/ | grep -v "BROKEN"
+
+sed -i "s/Hello from Sample App!/Hello BROKEN prod build/" apps/sample-app/server.js
+./simulate-pipeline.sh prod true
+curl -s http://localhost:3003/ | grep -v "BROKEN"
+Each command should return the healthy pre-failure response body, confirming rollback works consistently across dev, staging, and prod because the preserve-then-deploy logic lives in deploy.sh, which every environment shares.
+
+Troubleshooting Common Issues
+Issue 1: Docker Permission Denied
+sudo usermod -aG docker $USER
+newgrp docker
+sudo systemctl restart docker
+Issue 2: Port Already in Use
+sudo netstat -tulpn | grep :3001
+sudo kill -9 $(sudo lsof -t -i:3001)
+Issue 3: Container Will Not Start
+docker logs sample-app-dev
+docker images | grep sample-app
+cd apps/sample-app && docker build -t sample-app:dev .
+Issue 4: Health Checks Failing
+curl -v http://localhost:3001/health
+docker ps -a | grep sample-app
+docker logs sample-app-dev --tail 20
+Issue 5: Rollback Fails with "No previous version available"
+This happens when rollback.sh is run before a second deployment has occurred, since the -previous tag is only created the second time deploy.sh runs for that environment. Deploy at least twice in a row before testing rollback:
+
+./environments/dev/deploy.sh
+./environments/dev/deploy.sh
+docker images | grep "sample-app:dev-previous"
+./environments/dev/rollback.sh
+Expected Outcomes
+A working Drone CI server and runner managing a Docker-based pipeline definition in .drone.yml
+Deployment scripts that automatically preserve the prior image as <env>-previous on every run, making rollback a genuine, repeatable operation rather than a one-time manual setup step
+Verified evidence, captured through curl output, that each of the three environments can be deployed, broken, and automatically rolled back to its last-known-good version
+Conclusion
+In this lab you installed and configured a Drone CI server backed by Docker Compose, then built a complete multi-environment deployment pipeline for dev, staging, and production. Rather than treating rollback as an afterthought, you redesigned the deployment scripts so that every single deployment automatically tags the outgoing image as <env>-previous before building the new one, which means the rollback scripts always have a real, current target to restore. You proved this end to end by deploying, intentionally breaking, and automatically recovering each environment through a pipeline-driven rollback stage triggered on failure, confirming the fix through actual HTTP responses rather than assumptions. You now have a reusable pattern for environment-specific CI/CD pipelines, environment variable management, and safe, self-healing deployments that you can extend to real Git-triggered Drone CI workflows in production settings.

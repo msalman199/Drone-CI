@@ -1,0 +1,25 @@
+# Reusable step block: Node.js install, lint, test, build
+steps:
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - echo "Installing Node.js dependencies for $${PROJECT_NAME}"
+      - npm ci
+
+  - name: lint
+    image: node:18-alpine
+    commands:
+      - echo "Running ESLint for $${PROJECT_NAME}"
+      - npm run lint
+
+  - name: test
+    image: node:18-alpine
+    commands:
+      - echo "Running tests for $${PROJECT_NAME}"
+      - npm test
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - echo "Building $${PROJECT_NAME}"
+      - npm run build

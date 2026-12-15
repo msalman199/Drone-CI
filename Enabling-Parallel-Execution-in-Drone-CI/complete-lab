@@ -1,0 +1,612 @@
+Lab: Enabling Parallel Execution in Drone CI
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Configure parallel task execution in Drone CI pipelines to improve build performance
+Set up proper dependencies between parallel tasks to ensure correct execution order
+Implement conditional parallel execution based on branch and event triggers
+Test and measure parallel execution behavior using local scripts and a visualization tool
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of CI/CD concepts and pipelines
+Familiarity with YAML syntax and configuration files
+Knowledge of Git version control basics
+Understanding of Docker containers and basic containerization concepts
+Comfort working in a Linux terminal
+This lab is performed entirely in an isolated, self-owned practice environment (a personal Linux VM or lab sandbox). No production systems, shared infrastructure, or third-party services are used. The following tools are required and will be installed during the lab:
+
+sudo apt update
+sudo apt install -y docker.io git python3 python3-pip bc
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+newgrp docker
+pip3 install pyyaml
+Task 1: Build a Sample Project and a Sequential Pipeline
+Subtask 1.1: Create the Sample Application
+mkdir -p ~/sample-project
+cd ~/sample-project
+git init
+
+cat > app.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Sample Python application for demonstrating parallel CI/CD execution
+"""
+
+def add_numbers(a, b):
+    """Add two numbers together"""
+    return a + b
+
+def multiply_numbers(a, b):
+    """Multiply two numbers together"""
+    return a * b
+
+def divide_numbers(a, b):
+    """Divide two numbers"""
+    if b == 0:
+        raise ValueError("Cannot divide by zero")
+    return a / b
+
+if __name__ == "__main__":
+    print("Sample Application Running")
+    print(f"Addition: 5 + 3 = {add_numbers(5, 3)}")
+    print(f"Multiplication: 5 * 3 = {multiply_numbers(5, 3)}")
+    print(f"Division: 15 / 3 = {divide_numbers(15, 3)}")
+EOF
+
+cat > test_app.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Unit tests for the sample application
+"""
+import unittest
+from app import add_numbers, multiply_numbers, divide_numbers
+
+class TestApp(unittest.TestCase):
+
+    def test_add_numbers(self):
+        self.assertEqual(add_numbers(2, 3), 5)
+        self.assertEqual(add_numbers(-1, 1), 0)
+
+    def test_multiply_numbers(self):
+        self.assertEqual(multiply_numbers(3, 4), 12)
+        self.assertEqual(multiply_numbers(-2, 3), -6)
+
+    def test_divide_numbers(self):
+        self.assertEqual(divide_numbers(10, 2), 5)
+        with self.assertRaises(ValueError):
+            divide_numbers(10, 0)
+
+if __name__ == '__main__':
+    unittest.main()
+EOF
+
+cat > requirements.txt << 'EOF'
+pytest==7.4.0
+flake8==6.0.0
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+CMD ["python", "app.py"]
+EOF
+
+git add .
+git commit -m "Initial sample application"
+Subtask 1.2: Create a Sequential Drone CI Pipeline
+This .drone.yml runs every step one after another, even though several steps (linting, testing) have no dependency on each other. This is the baseline we will optimize.
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: sequential-pipeline
+
+steps:
+- name: install-dependencies
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+
+- name: code-quality-check
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - flake8 app.py test_app.py --max-line-length=88
+
+- name: run-unit-tests
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+
+- name: build-docker-image
+  image: docker:24.0
+  volumes:
+  - name: dockersock
+    path: /var/run/docker.sock
+  commands:
+  - docker build -t sample-app:latest .
+
+volumes:
+- name: dockersock
+  host:
+    path: /var/run/docker.sock
+
+trigger:
+  branch:
+  - main
+  - master
+EOF
+
+git add .drone.yml
+git commit -m "Add sequential pipeline"
+Subtask 1.3: Locally Simulate and Time the Sequential Pipeline
+Since this lab environment does not connect to a live Git remote or Drone server webhook, we simulate each pipeline step locally with Docker, using the same commands the pipeline would run. This lets you measure real execution time differences without needing a fully wired-up Drone server and source control host.
+
+cat > test_sequential.sh << 'EOF'
+#!/bin/bash
+set -uo pipefail
+
+CONTAINERS=()
+
+cleanup() {
+    echo ""
+    echo "Cleaning up any running containers..."
+    for c in "${CONTAINERS[@]}"; do
+        docker rm -f "$c" >/dev/null 2>&1 || true
+    done
+}
+trap cleanup EXIT INT TERM
+
+run_step() {
+    local name=$1
+    shift
+    local cid="step-${name}-$$"
+    CONTAINERS+=("$cid")
+    echo "Step: $name"
+    if ! docker run --rm --name "$cid" -v "$(pwd)":/app -w /app "$@"; then
+        echo "ERROR: step '$name' failed" >&2
+        exit 1
+    fi
+}
+
+start_time=$(date +%s)
+
+run_step "install" python:3.9 sh -c "pip install -r requirements.txt"
+run_step "lint" python:3.9 sh -c "pip install flake8 && flake8 app.py test_app.py --max-line-length=88"
+run_step "test" python:3.9 sh -c "pip install pytest && python -m pytest test_app.py -v"
+
+echo "Step: build-docker-image"
+if ! docker build -t sample-app:sequential .; then
+    echo "ERROR: docker build failed" >&2
+    exit 1
+fi
+
+total_time=$(( $(date +%s) - start_time ))
+echo ""
+echo "=== Sequential Execution Total Time: ${total_time}s ==="
+EOF
+
+chmod +x test_sequential.sh
+./test_sequential.sh
+Deliverable: A committed .drone.yml sequential pipeline and a successful run of test_sequential.sh that prints a total execution time. Record this number; you will compare it to the parallel run in Task 2.
+
+Expected result: All three Docker-based steps and the image build complete without error, ending with a line similar to === Sequential Execution Total Time: 24s === (the exact number depends on your machine).
+
+Task 2: Configure and Measure Parallel Execution
+Subtask 2.1: Rewrite the Pipeline with Parallel Steps
+In Drone CI, steps in the same pipeline run in parallel by default unless a depends_on field forces ordering. Here, install-dependencies must run first, but code-quality-check, run-unit-tests, and security-scan are independent of each other and can run concurrently once dependencies are installed.
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: parallel-pipeline
+
+steps:
+- name: install-dependencies
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+
+- name: code-quality-check
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - flake8 app.py test_app.py --max-line-length=88
+  depends_on:
+  - install-dependencies
+
+- name: run-unit-tests
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+  depends_on:
+  - install-dependencies
+
+- name: security-scan
+  image: python:3.9
+  commands:
+  - pip install safety
+  - safety check -r requirements.txt --full-report || true
+  depends_on:
+  - install-dependencies
+
+- name: build-docker-image
+  image: docker:24.0
+  volumes:
+  - name: dockersock
+    path: /var/run/docker.sock
+  commands:
+  - docker build -t sample-app:latest .
+  depends_on:
+  - code-quality-check
+  - run-unit-tests
+  - security-scan
+
+volumes:
+- name: dockersock
+  host:
+    path: /var/run/docker.sock
+
+trigger:
+  branch:
+  - main
+  - master
+EOF
+
+git add .drone.yml
+git commit -m "Configure parallel execution with depends_on"
+Note on depends_on: it is only valid between steps inside the same pipeline. A separate kind: pipeline document cannot use a step-level depends_on to reference another pipeline's step. If you want one pipeline to wait for another pipeline in the same .drone.yml, the second pipeline document must declare a top-level depends_on: [first-pipeline-name], and both pipelines must be independently valid (each with its own steps: and trigger:). Matrix pipelines are commonly left independent, running in parallel alongside other pipelines rather than depending on them, since matrix jobs are usually fast, isolated verification builds.
+
+Subtask 2.2: Simulate Parallel Execution Locally and Compare Timing
+cat > test_parallel.sh << 'EOF'
+#!/bin/bash
+set -uo pipefail
+
+CONTAINERS=()
+
+cleanup() {
+    echo ""
+    echo "Cleaning up any running containers..."
+    for c in "${CONTAINERS[@]}"; do
+        docker rm -f "$c" >/dev/null 2>&1 || true
+    done
+}
+trap cleanup EXIT INT TERM
+
+run_step_bg() {
+    local name=$1
+    shift
+    local cid="pstep-${name}-$$"
+    CONTAINERS+=("$cid")
+    (
+        if docker run --rm --name "$cid" -v "$(pwd)":/app -w /app "$@" > "/tmp/${cid}.log" 2>&1; then
+            echo "OK: $name"
+        else
+            echo "FAILED: $name (see /tmp/${cid}.log)"
+        fi
+    ) &
+}
+
+start_time=$(date +%s)
+
+echo "Step: install-dependencies"
+docker run --rm --name "install-$$" -v "$(pwd)":/app -w /app python:3.9 \
+    sh -c "pip install -r requirements.txt"
+if [ $? -ne 0 ]; then
+    echo "ERROR: install-dependencies failed" >&2
+    exit 1
+fi
+
+echo "Running code-quality-check, run-unit-tests, and security-scan in parallel..."
+run_step_bg "lint" python:3.9 sh -c "pip install flake8 && flake8 app.py test_app.py --max-line-length=88"
+run_step_bg "test" python:3.9 sh -c "pip install pytest && python -m pytest test_app.py -v"
+run_step_bg "security" python:3.9 sh -c "pip install safety && (safety check -r requirements.txt --full-report || true)"
+
+wait
+
+echo "Step: build-docker-image"
+if ! docker build -t sample-app:parallel .; then
+    echo "ERROR: docker build failed" >&2
+    exit 1
+fi
+
+total_time=$(( $(date +%s) - start_time ))
+echo ""
+echo "=== Parallel Execution Total Time: ${total_time}s ==="
+EOF
+
+chmod +x test_parallel.sh
+./test_parallel.sh
+Deliverable: A committed parallel-pipeline in .drone.yml, plus successful output from test_parallel.sh ending in a line such as === Parallel Execution Total Time: 15s ===.
+
+Expected result: The parallel total time should be noticeably lower than the sequential total time recorded in Task 1, since linting, testing, and the security scan now overlap instead of running back-to-back.
+
+Subtask 2.3: Add Conditional Parallel Steps
+Extend the pipeline so extra checks only run for pull request events, while a lightweight validation always runs. This demonstrates using when blocks to control which parallel branches execute.
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: conditional-parallel-pipeline
+
+steps:
+- name: basic-validation
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - python -c "import app; print('App imports successfully')"
+
+- name: run-unit-tests
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+  depends_on:
+  - basic-validation
+
+- name: code-quality-check
+  image: python:3.9
+  commands:
+  - pip install -r requirements.txt
+  - flake8 app.py test_app.py --max-line-length=88
+  depends_on:
+  - basic-validation
+  when:
+    event:
+    - pull_request
+    - push
+
+- name: security-scan
+  image: python:3.9
+  commands:
+  - pip install safety
+  - safety check -r requirements.txt --full-report || true
+  depends_on:
+  - basic-validation
+  when:
+    event:
+    - push
+
+trigger:
+  branch:
+  - main
+  - master
+  event:
+  - push
+  - pull_request
+
+---
+kind: pipeline
+type: docker
+name: matrix-parallel-pipeline
+
+steps:
+- name: test-matrix
+  image: python:${DRONE_STAGE_MACHINE}
+  commands:
+  - pip install -r requirements.txt
+  - python -m pytest test_app.py -v
+
+trigger:
+  branch:
+  - main
+  event:
+  - push
+EOF
+
+git add .drone.yml
+git commit -m "Add conditional parallel steps and independent matrix pipeline"
+Deliverable: A .drone.yml containing two independent pipeline documents: conditional-parallel-pipeline (with when conditions controlling which steps run per event type) and matrix-parallel-pipeline (declared independently, with no cross-pipeline depends_on).
+
+Expected result: Reviewing the YAML (for example with python3 -c "import yaml; list(yaml.safe_load_all(open('.drone.yml')))") parses cleanly with no errors, confirming both pipeline documents are syntactically valid.
+
+Task 3: Analyze Pipeline Structure with a Visualization Script
+Subtask 3.1: Write the Dependency Analysis Tool
+This script parses a .drone.yml file, groups steps into dependency levels, and reports which levels can run in parallel. This helps you reason about parallelization opportunities before running a pipeline for real.
+
+cat > visualize_pipeline.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Pipeline Visualization Tool for Drone CI Parallel Execution
+
+Parses a .drone.yml file, groups steps by dependency level, and reports
+which levels can execute in parallel.
+"""
+
+import sys
+import yaml
+from datetime import datetime
+
+
+def parse_drone_config(config_file):
+    """Parse a Drone CI configuration file containing one or more documents."""
+    try:
+        with open(config_file, "r") as f:
+            documents = list(yaml.safe_load_all(f))
+        return [doc for doc in documents if isinstance(doc, dict)]
+    except FileNotFoundError:
+        print(f"Error: file not found: {config_file}")
+        return None
+    except yaml.YAMLError as e:
+        print(f"Error parsing YAML: {e}")
+        return None
+
+
+def analyze_dependencies(steps):
+    """Group steps into levels based on depends_on relationships."""
+    dependency_graph = {step["name"]: step.get("depends_on", []) for step in steps}
+    parallel_groups = []
+    processed = set()
+    level = 0
+
+    while len(processed) < len(steps):
+        current_level = []
+
+        for step in steps:
+            step_name = step["name"]
+            if step_name in processed:
+                continue
+
+            depends_on = dependency_graph[step_name]
+            if all(dep in processed for dep in depends_on):
+                current_level.append(step_name)
+
+        if current_level:
+            parallel_groups.append(
+                {
+                    "level": level,
+                    "steps": current_level,
+                    "can_run_parallel": len(current_level) > 1,
+                }
+            )
+            processed.update(current_level)
+            level += 1
+        else:
+            remaining = [s["name"] for s in steps if s["name"] not in processed]
+            print(f"Warning: possible circular or missing dependency: {remaining}")
+            break
+
+    return parallel_groups
+
+
+def generate_pipeline_report(pipelines):
+    """Generate a structured analysis report for each pipeline document."""
+    report = {
+        "analysis_date": datetime.now().isoformat(),
+        "pipelines": [],
+    }
+
+    for pipeline in pipelines:
+        if "steps" not in pipeline:
+            continue
+
+        pipeline_name = pipeline.get("name", "unnamed")
+        steps = pipeline["steps"]
+
+        parallel_groups = analyze_dependencies(steps)
+
+        total_steps = len(steps)
+        parallel_steps = sum(
+            len(group["steps"]) for group in parallel_groups if group["can_run_parallel"]
+        )
+        sequential_steps = total_steps - parallel_steps
+
+        pipeline_analysis = {
+            "name": pipeline_name,
+            "total_steps": total_steps,
+            "parallel_groups": parallel_groups,
+            "parallelization_potential": {
+                "parallel_steps": parallel_steps,
+                "sequential_steps": sequential_steps,
+                "parallelization_ratio": round(parallel_steps / total_steps * 100, 2)
+                if total_steps > 0
+                else 0,
+            },
+        }
+
+        report["pipelines"].append(pipeline_analysis)
+
+    return report
+
+
+def print_pipeline_visualization(report):
+    """Print a readable, formatted view of the pipeline analysis report."""
+    print("=" * 80)
+    print("DRONE CI PIPELINE PARALLEL EXECUTION ANALYSIS")
+    print(f"Analysis date: {report['analysis_date']}")
+    print("=" * 80)
+
+    if not report["pipelines"]:
+        print("\nNo pipelines with steps were found in the provided file.")
+        return
+
+    for pipeline in report["pipelines"]:
+        print(f"\nPipeline: {pipeline['name']}")
+        print("-" * 50)
+
+        print(f"Total Steps: {pipeline['total_steps']}")
+        print(
+            f"Parallelization Ratio: "
+            f"{pipeline['parallelization_potential']['parallelization_ratio']}%"
+        )
+        print()
+
+        print("Execution Flow:")
+        for group in pipeline["parallel_groups"]:
+            level = group["level"]
+            steps = group["steps"]
+            parallel = group["can_run_parallel"]
+
+            if parallel:
+                print(f"  Level {level} (PARALLEL - {len(steps)} steps):")
+                for step_name in steps:
+                    print(f"    - {step_name}")
+            else:
+                print(f"  Level {level} (sequential):")
+                for step_name in steps:
+                    print(f"    - {step_name}")
+        print()
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("Usage: python3 visualize_pipeline.py <path-to-.drone.yml>")
+        sys.exit(1)
+
+    config_file = sys.argv[1]
+    pipelines = parse_drone_config(config_file)
+
+    if pipelines is None:
+        sys.exit(1)
+
+    if not pipelines:
+        print("No valid pipeline documents found in the file.")
+        sys.exit(1)
+
+    report = generate_pipeline_report(pipelines)
+    print_pipeline_visualization(report)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+chmod +x visualize_pipeline.py
+Subtask 3.2: Run the Visualization Against Your Pipeline
+python3 visualize_pipeline.py .drone.yml
+Deliverable: Console output showing each pipeline's name, total step count, parallelization ratio, and a level-by-level execution flow marking which levels run in parallel.
+
+Expected result: For conditional-parallel-pipeline, you should see basic-validation alone at Level 0 (sequential), followed by a Level 1 marked PARALLEL containing run-unit-tests, code-quality-check, and security-scan, since all three depend only on basic-validation. The matrix-parallel-pipeline document (having no depends_on fields) should report all its steps at Level 0.
+
+Subtask 3.3: Validate the Full .drone.yml Syntax
+python3 -c "
+import yaml
+with open('.drone.yml') as f:
+    docs = list(yaml.safe_load_all(f))
+print(f'Parsed {len(docs)} pipeline document(s) successfully')
+for d in docs:
+    print(f\"  - {d.get('kind')}: {d.get('name')}\")
+"
+Deliverable: Output confirming the number of parsed documents and listing each pipeline's kind and name, with no YAML parsing errors.
+
+Expected result: A line reading Parsed 2 pipeline document(s) successfully, followed by the two pipeline names from Task 2, Subtask 2.3.
+
+Expected Outcomes
+A working .drone.yml that demonstrates sequential, parallel, and conditional parallel step execution using correct Drone CI syntax
+Measured, side-by-side timing evidence (from test_sequential.sh and test_parallel.sh) showing that parallelizing independent steps reduces total pipeline duration
+A reusable Python tool (visualize_pipeline.py) that can analyze any Drone CI pipeline file and report its dependency structure and parallelization ratio
+Troubleshooting
+Issue: docker: permission denied while trying to connect to the Docker daemon socket Diagnostic hint: your shell session has not picked up the docker group membership yet. Check with groups $USER; if docker is missing, log out and back in, or run newgrp docker again in the current shell.
+
+Issue: visualize_pipeline.py reports "possible circular or missing dependency" Diagnostic hint: a step's depends_on list references a step name that does not exist or is misspelled elsewhere in the same pipeline document. Compare every depends_on entry against the exact name fields in that pipeline's steps list (cross-pipeline references are not valid).
+
+Conclusion
+In this lab, you built a small Python application and progressively evolved its Drone CI configuration from a fully sequential pipeline into one that uses depends_on to run independent steps such as linting, testing, and security scanning in parallel, and further refined it with when conditions for event-based conditional execution. You measured the practical performance difference between sequential and parallel execution using local Docker-based simulation scripts with proper cleanup and error handling, and you built a Python analysis tool that parses a .drone.yml file and reports its dependency levels and parallelization ratio. Through this process you learned that parallelization in Drone CI is controlled entirely through step-level depends_on relationships within a single pipeline document, and that cross-pipeline dependencies require top-level depends_on between independently valid pipeline definitions rather than step-level references. From here, you could extend this work by experimenting with Drone's matrix strategy across additional runtime versions, or by connecting a real Drone server and Git remote to observe these same parallel execution patterns running against an actual webhook-triggered build.

@@ -1,0 +1,30 @@
+# Drone Template Registry
+# Documents available reusable step blocks and their required parameters
+templates:
+  base-setup:
+    path: templates/base/setup.yml
+    description: "Common setup and security scanning steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  base-deploy:
+    path: templates/base/deploy.yml
+    description: "Staging deployment steps with health checks"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  nodejs-build:
+    path: templates/nodejs/build.yml
+    description: "Node.js install, lint, test, build steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true
+
+  python-build:
+    path: templates/python/build.yml
+    description: "Python install, lint, test steps"
+    parameters:
+      - name: PROJECT_NAME
+        required: true

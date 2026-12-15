@@ -1,0 +1,566 @@
+Lab 2: Configuring Drone with GitHub
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Drone CI server on a Linux machine
+Connect Drone CI with GitHub for repository integration
+Create a sample GitHub repository with proper configuration
+Set up a basic CI/CD pipeline that automatically triggers on code push
+Understand the fundamentals of continuous integration workflows
+Troubleshoot common Drone CI configuration issues
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Git and GitHub concepts
+Familiarity with Linux command line operations
+Knowledge of YAML syntax basics
+Understanding of Docker containers (basic level)
+A GitHub account (free account is sufficient)
+Basic knowledge of continuous integration concepts
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux environment. The provided machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Important Note: All tasks in this lab will be performed on a single Linux machine. No additional virtual machines or remote hosts are required.
+
+Task 1: Setting Up the Environment
+Subtask 1.1: Update System and Install Prerequisites
+First, update your Linux system and install the necessary tools.
+
+# Update package repositories
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y curl wget git docker.io docker-compose
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+
+# Verify Docker installation
+docker --version
+docker-compose --version
+Subtask 1.2: Install Drone CLI
+Install the Drone command-line interface tool for easier management.
+
+# Download Drone CLI
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz | tar zx
+
+# Move to system path
+sudo mv drone /usr/local/bin/
+
+# Verify installation
+drone --version
+Subtask 1.3: Generate GitHub OAuth Application
+Before setting up Drone, you need to create a GitHub OAuth application:
+
+Go to GitHub and log into your account
+Navigate to Settings > Developer settings > OAuth Apps
+Click New OAuth App
+Fill in the application details:
+Application name: Drone CI Lab
+Homepage URL: http://localhost:8080
+Authorization callback URL: http://localhost:8080/login
+Click Register application
+Note down the Client ID and generate a Client Secret
+Keep these credentials safe as you'll need them in the next task
+Task 2: Installing and Configuring Drone Server
+Subtask 2.1: Create Drone Configuration Directory
+Set up the directory structure for Drone configuration files.
+
+# Create Drone directory
+mkdir -p ~/drone-lab
+cd ~/drone-lab
+
+# Create data directory for Drone
+mkdir -p drone-data
+Subtask 2.2: Create Docker Compose Configuration
+Create a Docker Compose file to run Drone server and runner.
+
+# Create docker-compose.yml file
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ./drone-data:/data
+    environment:
+      - DRONE_GITHUB_CLIENT_ID=your_github_client_id
+      - DRONE_GITHUB_CLIENT_SECRET=your_github_client_secret
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:your_github_username,admin:true
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-duper-secret
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    depends_on:
+      - drone-server
+    restart: unless-stopped
+EOF
+Subtask 2.3: Configure Environment Variables
+Update the Docker Compose file with your actual GitHub credentials.
+
+# Replace placeholder values with your actual credentials
+# Use your favorite text editor (nano, vim, etc.)
+nano docker-compose.yml
+
+# Replace the following values:
+# - your_github_client_id: Replace with your GitHub OAuth Client ID
+# - your_github_client_secret: Replace with your GitHub OAuth Client Secret
+# - your_github_username: Replace with your GitHub username
+Important Configuration Notes:
+
+DRONE_GITHUB_CLIENT_ID: Your GitHub OAuth application Client ID
+DRONE_GITHUB_CLIENT_SECRET: Your GitHub OAuth application Client Secret
+DRONE_RPC_SECRET: A shared secret between server and runner (keep as is for lab)
+DRONE_USER_CREATE: Replace your_github_username with your actual GitHub username
+Subtask 2.4: Start Drone Services
+Launch the Drone CI server and runner using Docker Compose.
+
+# Start Drone services
+docker-compose up -d
+
+# Verify services are running
+docker-compose ps
+
+# Check logs if needed
+docker-compose logs drone-server
+docker-compose logs drone-runner
+Subtask 2.5: Access Drone Web Interface
+Open a web browser and navigate to http://localhost:8080
+You should see the Drone login page
+Click Continue to authenticate with GitHub
+Authorize the Drone application when prompted by GitHub
+You should now see the Drone dashboard with your GitHub repositories
+Task 3: Creating a Sample Repository
+Subtask 3.1: Create a New GitHub Repository
+Create a new repository on GitHub for testing Drone CI integration.
+
+Go to GitHub and click New repository
+Set repository name: drone-ci-lab
+Make it Public (required for free GitHub accounts with Drone)
+Initialize with a README file
+Click Create repository
+Subtask 3.2: Clone Repository Locally
+Clone the newly created repository to your local machine.
+
+# Navigate to home directory
+cd ~
+
+# Clone your repository (replace YOUR_USERNAME with your GitHub username)
+git clone https://github.com/YOUR_USERNAME/drone-ci-lab.git
+
+# Navigate to repository directory
+cd drone-ci-lab
+
+# Verify repository structure
+ls -la
+Subtask 3.3: Create Sample Application Files
+Create a simple Python application for testing the CI pipeline.
+
+# Create a simple Python application
+cat > app.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Simple Python application for Drone CI testing
+"""
+
+def add_numbers(a, b):
+    """Add two numbers and return the result"""
+    return a + b
+
+def multiply_numbers(a, b):
+    """Multiply two numbers and return the result"""
+    return a * b
+
+def main():
+    """Main function"""
+    print("Simple Calculator App")
+    print("5 + 3 =", add_numbers(5, 3))
+    print("4 * 6 =", multiply_numbers(4, 6))
+    print("Application executed successfully!")
+
+if __name__ == "__main__":
+    main()
+EOF
+
+# Create test file
+cat > test_app.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Unit tests for the simple calculator app
+"""
+
+import unittest
+from app import add_numbers, multiply_numbers
+
+class TestCalculator(unittest.TestCase):
+    
+    def test_add_numbers(self):
+        """Test addition function"""
+        self.assertEqual(add_numbers(2, 3), 5)
+        self.assertEqual(add_numbers(-1, 1), 0)
+        self.assertEqual(add_numbers(0, 0), 0)
+    
+    def test_multiply_numbers(self):
+        """Test multiplication function"""
+        self.assertEqual(multiply_numbers(3, 4), 12)
+        self.assertEqual(multiply_numbers(-2, 3), -6)
+        self.assertEqual(multiply_numbers(0, 5), 0)
+
+if __name__ == '__main__':
+    unittest.main()
+EOF
+
+# Create requirements file
+cat > requirements.txt << 'EOF'
+# No external dependencies for this simple app
+# This file is included for demonstration purposes
+EOF
+Task 4: Setting Up Drone Pipeline Configuration
+Subtask 4.1: Create Drone Pipeline File
+Create the main Drone CI configuration file that defines your pipeline.
+
+# Create .drone.yml file in repository root
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: default
+
+steps:
+- name: test
+  image: python:3.9-slim
+  commands:
+  - echo "Starting Python application tests..."
+  - python --version
+  - python -m py_compile app.py
+  - python -m unittest test_app.py -v
+  - echo "All tests passed successfully!"
+
+- name: build
+  image: python:3.9-slim
+  commands:
+  - echo "Building application..."
+  - python app.py
+  - echo "Build completed successfully!"
+
+- name: notify
+  image: alpine:latest
+  commands:
+  - echo "Pipeline completed successfully!"
+  - echo "Commit: $DRONE_COMMIT"
+  - echo "Branch: $DRONE_BRANCH"
+  - echo "Build Number: $DRONE_BUILD_NUMBER"
+  when:
+    status:
+    - success
+
+trigger:
+  branch:
+  - main
+  - master
+  event:
+  - push
+  - pull_request
+EOF
+Subtask 4.2: Understanding Pipeline Configuration
+Let's break down the key components of the .drone.yml file:
+
+Pipeline Structure:
+
+kind: Defines the resource type (pipeline)
+type: Specifies the execution environment (docker)
+name: Pipeline identifier
+Steps Configuration:
+
+test: Runs unit tests and syntax validation
+build: Executes the application
+notify: Provides build information and status
+Trigger Configuration:
+
+branch: Specifies which branches trigger the pipeline
+event: Defines triggering events (push, pull_request)
+Subtask 4.3: Commit and Push Changes
+Add all files to the repository and push to GitHub.
+
+# Add all files to git
+git add .
+
+# Commit changes
+git commit -m "Add sample Python app and Drone CI configuration"
+
+# Push to GitHub
+git push origin main
+Task 5: Activating Repository in Drone
+Subtask 5.1: Enable Repository in Drone Dashboard
+Return to the Drone web interface at http://localhost:8080
+You should see your drone-ci-lab repository in the list
+Click the Activate button next to your repository
+The repository status should change to Active
+Subtask 5.2: Configure Repository Settings
+Click on your activated repository name
+Go to Settings tab
+Verify the following settings:
+Configuration: .drone.yml
+Timeout: 60m (default)
+Trusted: Leave unchecked for security
+Save any changes if needed
+Subtask 5.3: Trigger First Build
+Since you already pushed code, a build should have been triggered automatically. If not:
+
+Go to your repository on GitHub
+Make a small change to the README.md file
+Commit and push the change
+Return to Drone dashboard to see the build trigger
+Task 6: Monitoring and Verifying Pipeline Execution
+Subtask 6.1: View Build Execution
+In the Drone dashboard, click on your repository
+You should see build history with build numbers
+Click on the latest build to view details
+Observe the pipeline steps executing in real-time
+Subtask 6.2: Analyze Build Logs
+Examine the logs for each pipeline step:
+
+Test Step: Should show Python version, syntax check, and unit test results
+Build Step: Should display application execution output
+Notify Step: Should show commit information and build details
+Subtask 6.3: Verify Build Status
+Check that your build completes successfully:
+
+Build status should show Success (green)
+All pipeline steps should have completed
+No error messages in the logs
+Task 7: Testing Pipeline Triggers
+Subtask 7.1: Test Push Trigger
+Create a new change to test the push trigger:
+
+# Navigate to repository directory
+cd ~/drone-ci-lab
+
+# Create a new feature
+cat >> app.py << 'EOF'
+
+def subtract_numbers(a, b):
+    """Subtract two numbers and return the result"""
+    return a - b
+EOF
+
+# Update test file
+cat >> test_app.py << 'EOF'
+
+    def test_subtract_numbers(self):
+        """Test subtraction function"""
+        self.assertEqual(subtract_numbers(5, 3), 2)
+        self.assertEqual(subtract_numbers(0, 5), -5)
+        self.assertEqual(subtract_numbers(-2, -3), 1)
+EOF
+
+# Commit and push changes
+git add .
+git commit -m "Add subtraction function with tests"
+git push origin main
+Subtask 7.2: Monitor Automatic Build
+Return to Drone dashboard
+Verify that a new build was triggered automatically
+Watch the build progress and ensure it completes successfully
+Check that the new tests are executed in the test step
+Subtask 7.3: Test Branch-Based Triggers
+Create a new branch to test branch-specific triggers:
+
+# Create and switch to new branch
+git checkout -b feature/division
+
+# Add new functionality
+cat >> app.py << 'EOF'
+
+def divide_numbers(a, b):
+    """Divide two numbers and return the result"""
+    if b == 0:
+        raise ValueError("Cannot divide by zero")
+    return a / b
+EOF
+
+# Add corresponding tests
+cat >> test_app.py << 'EOF'
+
+    def test_divide_numbers(self):
+        """Test division function"""
+        self.assertEqual(divide_numbers(10, 2), 5.0)
+        self.assertEqual(divide_numbers(9, 3), 3.0)
+        with self.assertRaises(ValueError):
+            divide_numbers(5, 0)
+EOF
+
+# Commit and push new branch
+git add .
+git commit -m "Add division function with tests"
+git push origin feature/division
+Note: This push should NOT trigger a build since the branch is not in the trigger configuration.
+
+Troubleshooting Common Issues
+Issue 1: Drone Server Not Starting
+Symptoms: Cannot access Drone web interface
+
+Solutions:
+
+# Check Docker service status
+sudo systemctl status docker
+
+# Restart Docker if needed
+sudo systemctl restart docker
+
+# Check Drone container logs
+docker-compose logs drone-server
+
+# Verify port availability
+netstat -tlnp | grep 8080
+Issue 2: GitHub Authentication Fails
+Symptoms: Cannot login to Drone or authorization errors
+
+Solutions:
+
+Verify GitHub OAuth application settings
+Check callback URL is exactly http://localhost:8080/login
+Ensure Client ID and Secret are correctly configured
+Restart Drone services after configuration changes
+Issue 3: Repository Not Visible in Drone
+Symptoms: Repository doesn't appear in Drone dashboard
+
+Solutions:
+
+Ensure repository is public (required for free accounts)
+Check GitHub OAuth app permissions
+Refresh the Drone dashboard
+Verify your GitHub username in DRONE_USER_CREATE
+Issue 4: Build Fails to Start
+Symptoms: Build shows as pending but never starts
+
+Solutions:
+
+# Check runner status
+docker-compose logs drone-runner
+
+# Verify runner connectivity
+docker exec drone-runner drone ping
+
+# Restart runner if needed
+docker-compose restart drone-runner
+Advanced Configuration Options
+Custom Pipeline Variables
+You can add environment variables to your pipeline:
+
+steps:
+- name: test
+  image: python:3.9-slim
+  environment:
+    APP_ENV: testing
+    DEBUG: true
+  commands:
+  - echo "Environment: $APP_ENV"
+  - python -m unittest test_app.py -v
+Conditional Step Execution
+Execute steps based on conditions:
+
+- name: deploy
+  image: alpine:latest
+  commands:
+  - echo "Deploying to production..."
+  when:
+    branch:
+    - main
+    event:
+    - push
+Pipeline Dependencies
+Create dependent pipelines:
+
+depends_on:
+- test-pipeline
+
+steps:
+- name: deploy
+  image: alpine:latest
+  commands:
+  - echo "Deploying after tests pass..."
+Security Best Practices
+Repository Secrets
+For sensitive data, use Drone secrets instead of hardcoding:
+
+Go to repository settings in Drone
+Add secrets in the Secrets section
+Reference in pipeline: $SECRET_NAME
+Trusted Repositories
+Only enable Trusted mode for repositories you control completely, as it allows:
+
+Access to host volumes
+Privileged container execution
+Host network access
+Resource Limits
+Configure resource limits to prevent abuse:
+
+steps:
+- name: test
+  image: python:3.9-slim
+  resources:
+    limits:
+      memory: 128MiB
+      cpu: 100
+Conclusion
+Congratulations! You have successfully completed Lab 2: Configuring Drone with GitHub. In this lab, you accomplished the following:
+
+Key Achievements:
+
+Installed and configured Drone CI server on a Linux machine
+Successfully integrated Drone with GitHub using OAuth authentication
+Created a sample Python application with comprehensive unit tests
+Configured a complete CI/CD pipeline using .drone.yml
+Set up automated pipeline triggers for code push events
+Monitored and analyzed pipeline execution through the Drone dashboard
+Tested various trigger scenarios including branch-based builds
+Learned troubleshooting techniques for common Drone CI issues
+Why This Matters: This lab provided hands-on experience with modern DevOps practices using open-source tools. Drone CI integration with GitHub enables:
+
+Automated Quality Assurance: Every code change is automatically tested
+Faster Development Cycles: Immediate feedback on code changes
+Consistent Build Environment: Reproducible builds using Docker containers
+Collaboration Enhancement: Team members can see build status for all changes
+Risk Reduction: Catch issues early in the development process
+Real-World Applications: The skills learned in this lab are directly applicable to:
+
+Setting up CI/CD pipelines for software projects
+Implementing automated testing workflows
+Managing code quality in team environments
+Deploying applications with confidence
+Monitoring and maintaining build systems
+You now have a solid foundation in Drone CI configuration and can extend this knowledge to more complex scenarios involving multiple environments, advanced testing strategies, and deployment automation.
+
+Next Steps: Consider exploring advanced Drone features such as:
+
+Multi-stage pipelines
+Matrix builds for multiple environments
+Integration with container registries
+Deployment to cloud platforms
+Advanced security configurations
+The automated pipeline you've created will continue running, providing immediate feedback on any future code changes to your repository.
