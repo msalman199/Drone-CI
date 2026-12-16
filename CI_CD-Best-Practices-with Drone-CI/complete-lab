@@ -1,0 +1,333 @@
+Lab: CI/CD Best Practices with Drone CI - Caching and Parallel Execution
+Objectives
+By the end of this lab, students will be able to:
+
+Configure a Drone CI pipeline with multiple sequential and parallel steps in a single .drone.yml file
+Implement dependency-based parallel execution using the depends_on key to reduce total pipeline runtime
+Apply cache-friendly patterns for Node.js dependencies to avoid redundant installs across pipeline steps
+Use conditional execution (when blocks) to control which steps run based on branch and event type
+Implement a notification step that reports build status using Drone's built-in environment variables
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of CI/CD concepts (pipelines, steps, triggers)
+Familiarity with Docker containers
+Basic Git knowledge
+Comfort reading and editing YAML files
+Required tools and exact install commands (Ubuntu/Debian-based Linux):
+
+# Docker Engine (required to run Drone pipelines locally with the Drone CLI)
+sudo apt update
+sudo apt install -y docker.io git curl
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify Docker
+docker --version
+We will use the Drone CLI in "exec" mode, which runs a .drone.yml pipeline directly on the local Docker daemon without requiring a full Drone server, Gitea, or webhook infrastructure. This keeps the lab self-contained while exercising real pipeline syntax and execution.
+
+# Install Drone CLI
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz -o drone.tar.gz
+tar zxf drone.tar.gz -C /tmp
+sudo mv /tmp/drone /usr/local/bin/drone
+sudo chmod +x /usr/local/bin/drone
+
+# Verify installation
+drone --version
+Task 1: Build a Sample Application and a Baseline Pipeline
+Step 1: Create the sample Node.js application
+mkdir -p ~/drone-lab/sample-app
+cd ~/drone-lab/sample-app
+git init
+
+cat > package.json << 'EOF'
+{
+  "name": "drone-ci-demo",
+  "version": "1.0.0",
+  "description": "Demo application for Drone CI best practices",
+  "main": "app.js",
+  "scripts": {
+    "test": "node test.js",
+    "lint": "node lint.js",
+    "build": "mkdir -p dist && cp app.js dist/ && echo Build complete"
+  }
+}
+EOF
+
+cat > app.js << 'EOF'
+function greet(name) {
+  return "Hello, " + name + "!";
+}
+
+module.exports = { greet };
+EOF
+
+cat > test.js << 'EOF'
+const { greet } = require('./app');
+
+function assertEqual(actual, expected, message) {
+  if (actual !== expected) {
+    console.error("FAIL: " + message + " (expected '" + expected + "', got '" + actual + "')");
+    process.exit(1);
+  }
+  console.log("PASS: " + message);
+}
+
+assertEqual(greet("Drone"), "Hello, Drone!", "greet returns expected greeting");
+console.log("All tests passed");
+EOF
+
+cat > lint.js << 'EOF'
+const fs = require('fs');
+const content = fs.readFileSync('app.js', 'utf8');
+
+if (content.includes('\t')) {
+  console.error("Lint error: tab characters found, use spaces");
+  process.exit(1);
+}
+
+console.log("Lint check passed: no tab characters found");
+EOF
+
+git add .
+git commit -m "Initial commit of sample app"
+Deliverable: A local Git repository at ~/drone-lab/sample-app containing package.json, app.js, test.js, and lint.js. Running node test.js and node lint.js directly should both print success messages and exit with code 0.
+
+Step 2: Create a baseline pipeline with sequential steps
+cat > ~/drone-lab/sample-app/.drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: baseline
+
+steps:
+  - name: install
+    image: node:18-alpine
+    commands:
+      - echo "No external dependencies to install for this demo app"
+
+  - name: lint
+    image: node:18-alpine
+    commands:
+      - node lint.js
+    depends_on:
+      - install
+
+  - name: test
+    image: node:18-alpine
+    commands:
+      - node test.js
+    depends_on:
+      - install
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - npm run build
+    depends_on:
+      - lint
+      - test
+EOF
+Step 3: Execute the baseline pipeline locally
+cd ~/drone-lab/sample-app
+drone exec --trusted
+Deliverable and expected result: The command prints each step (install, lint, test, build) in order, with [install:...], [lint:...], [test:...], and [build:...] prefixed log lines, and finishes with pipeline execution complete. The lint and test steps both depend only on install, so their command output may interleave, but build must appear only after both have completed successfully.
+
+Task 2: Optimize with Parallel Execution and Dependency Caching
+Step 1: Restructure the pipeline for parallel quality checks
+Splitting independent checks into separate steps that share the same depends_on step lets Drone's runner schedule them concurrently instead of forcing a single linear chain.
+
+cat > ~/drone-lab/sample-app/.drone-parallel.yml << 'EOF'
+kind: pipeline
+type: docker
+name: parallel-execution
+
+steps:
+  - name: install
+    image: node:18-alpine
+    commands:
+      - echo "Dependencies installed (none required for this demo)"
+
+  - name: lint-check
+    image: node:18-alpine
+    commands:
+      - node lint.js
+    depends_on:
+      - install
+
+  - name: unit-tests
+    image: node:18-alpine
+    commands:
+      - node test.js
+    depends_on:
+      - install
+
+  - name: dependency-audit
+    image: node:18-alpine
+    commands:
+      - echo "Auditing dependency manifest..."
+      - cat package.json
+      - echo "No known vulnerable packages"
+    depends_on:
+      - install
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - npm run build
+    depends_on:
+      - lint-check
+      - unit-tests
+      - dependency-audit
+EOF
+Deliverable: lint-check, unit-tests, and dependency-audit all list only install in depends_on, making them independent of each other. build depends on all three, so it will not start until they all finish.
+
+Step 2: Run the parallel pipeline and observe scheduling
+cd ~/drone-lab/sample-app
+drone exec --trusted .drone-parallel.yml
+Expected result: All three of lint-check, unit-tests, and dependency-audit execute before build starts, but none of them wait on each other, only on install. Compare the total wall-clock time reported at the end of this run against the baseline run from Task 1 using the time command:
+
+time drone exec --trusted .drone-parallel.yml
+Step 3: Add a cache-friendly dependency install pattern
+Even without external npm packages in this demo, we simulate a realistic cache pattern: dependencies are installed once in an early step, and a marker file is used so later steps can confirm the cache was reused rather than reinstalled from scratch. This mirrors the real-world pattern of using a persisted node_modules directory across pipeline steps via a shared volume.
+
+cat > ~/drone-lab/sample-app/.drone-cache.yml << 'EOF'
+kind: pipeline
+type: docker
+name: cache-demo
+
+volumes:
+  - name: node-cache
+    temp: {}
+
+steps:
+  - name: install-and-cache
+    image: node:18-alpine
+    commands:
+      - mkdir -p /cache
+      - echo "Simulating dependency install..."
+      - echo "installed-$(date +%s)" > /cache/cache-marker.txt
+      - cat /cache/cache-marker.txt
+    volumes:
+      - name: node-cache
+        path: /cache
+
+  - name: use-cache
+    image: node:18-alpine
+    commands:
+      - echo "Reading cached marker from previous step..."
+      - cat /cache/cache-marker.txt
+      - echo "Cache reused successfully, skipping reinstall"
+    volumes:
+      - name: node-cache
+        path: /cache
+    depends_on:
+      - install-and-cache
+
+  - name: build-with-cache
+    image: node:18-alpine
+    commands:
+      - npm run build
+    depends_on:
+      - use-cache
+EOF
+cd ~/drone-lab/sample-app
+drone exec --trusted .drone-cache.yml
+Deliverable and expected result: The use-cache step output must display the same marker string (e.g. installed-1234567890) that install-and-cache created, proving the temp volume persisted data between steps rather than each step starting from a clean, empty filesystem.
+
+Task 3: Conditional Execution and Build Status Notification
+Step 1: Add branch- and event-based conditional steps
+cat > ~/drone-lab/sample-app/.drone-conditional.yml << 'EOF'
+kind: pipeline
+type: docker
+name: conditional-execution
+
+steps:
+  - name: basic-info
+    image: alpine:latest
+    commands:
+      - echo "Commit: ${DRONE_COMMIT_SHA}"
+      - echo "Branch: ${DRONE_COMMIT_BRANCH}"
+      - echo "Build number: ${DRONE_BUILD_NUMBER}"
+
+  - name: main-branch-only
+    image: alpine:latest
+    commands:
+      - echo "This step only runs on the main branch"
+    when:
+      branch:
+        - main
+
+  - name: feature-branch-only
+    image: alpine:latest
+    commands:
+      - echo "This step only runs on feature branches"
+    when:
+      branch:
+        - feature/*
+EOF
+Run this pipeline while overriding the branch value that Drone CLI simulates, to confirm conditional logic behaves as expected:
+
+cd ~/drone-lab/sample-app
+drone exec --trusted --branch=main .drone-conditional.yml
+Expected result: The output includes the basic-info step and the main-branch-only step, but does not print the feature-branch-only message, since that step's when.branch condition excludes main.
+
+drone exec --trusted --branch=feature/test-branch .drone-conditional.yml
+Expected result: This time feature-branch-only runs and main-branch-only is skipped, confirming that the when block correctly filters step execution per branch.
+
+Step 2: Add a completed success-notification step
+This step demonstrates a clean, fully closed notification step that reports the final build status using real Drone CLI environment variables (DRONE_BUILD_NUMBER, DRONE_COMMIT_SHA, DRONE_COMMIT_BRANCH).
+
+cat > ~/drone-lab/sample-app/.drone-notify.yml << 'EOF'
+kind: pipeline
+type: docker
+name: resilient-pipeline
+
+steps:
+  - name: install
+    image: node:18-alpine
+    commands:
+      - echo "Dependencies installed"
+
+  - name: test
+    image: node:18-alpine
+    commands:
+      - node test.js
+    depends_on:
+      - install
+
+  - name: build
+    image: node:18-alpine
+    commands:
+      - npm run build
+    depends_on:
+      - test
+
+  - name: success-notification
+    image: alpine:latest
+    commands:
+      - echo "Pipeline completed successfully!"
+      - echo "Build: ${DRONE_BUILD_NUMBER}"
+      - echo "Commit: ${DRONE_COMMIT_SHA}"
+      - echo "Branch: ${DRONE_COMMIT_BRANCH}"
+    depends_on:
+      - build
+    when:
+      status:
+        - success
+EOF
+cd ~/drone-lab/sample-app
+drone exec --trusted .drone-notify.yml
+Deliverable and expected result: The pipeline runs install, test, and build in sequence, then success-notification prints all four lines including a non-empty build number, commit SHA, and branch name. Because when.status is set to success, this step is skipped entirely if any earlier step in the pipeline fails, which you can verify by temporarily changing node test.js to node test.js && exit 1 in the test step and re-running the pipeline to confirm success-notification no longer executes.
+
+Expected Outcomes
+A working local Drone CI setup capable of executing .drone.yml pipelines against a sample Node.js application using drone exec
+A pipeline demonstrating measurable parallel execution of independent steps (lint, test, audit) that converge on a shared downstream build step
+A pipeline demonstrating cache persistence across steps using a shared temp volume, plus conditional branch-based execution and a properly closed status-aware notification step
+Troubleshooting
+Issue 1: drone exec fails with an error about Docker socket permissions. Diagnostic hint: Confirm your user is in the docker group with groups $USER, and that you ran newgrp docker or logged out and back in after usermod -aG docker.
+
+Issue 2: The use-cache step in Task 2 reports the marker file does not exist. Diagnostic hint: Check that both steps reference the exact same volumes.name value and mount path, and that the volume is declared under the top-level volumes key in the same pipeline, not in a separate file.
+
+Conclusion
+In this lab, you built a complete set of Drone CI pipelines for a sample Node.js application, progressing from a simple sequential pipeline to one that exploits parallel execution through shared depends_on dependencies, reducing overall pipeline duration by running independent lint, test, and audit steps concurrently. You then implemented a cache-persistence pattern using a shared temporary volume to avoid redundant work across steps, applied branch-based conditional execution with when blocks, and finished with a correctly closed, status-aware notification step that reports build metadata only on success. Together these exercises demonstrate core CI/CD best practices: minimizing redundant work through caching, reducing pipeline latency through parallelization, and using conditional logic and status-aware steps to keep feedback accurate and pipelines maintainable.
